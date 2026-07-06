@@ -12,24 +12,31 @@ import (
 )
 
 var (
-	ErrLockFailed      = errors.New("failed to acquire lock")
-	ErrLockNotHeld     = errors.New("lock not held")
-	ErrLockAlreadyHeld = errors.New("lock already held")
+	ErrLockFailed           = errors.New("failed to acquire lock")
+	ErrLockNotHeld          = errors.New("lock not held")
+	ErrLockAlreadyHeld      = errors.New("lock already held")
+	ErrLockDurationTooShort = errors.New("lock duration too short")
+)
+
+const (
+	kKeepAliveMinDuration = 2 * time.Second
+	kKeepAliveMinDelay    = kKeepAliveMinDuration / 3
 )
 
 // Lock 分布式锁
 type Lock struct {
-	client  redis.UniversalClient
-	key     string
-	mu      sync.Mutex
-	token   string
-	locked  bool
-	options *Options
+	client          redis.UniversalClient
+	key             string
+	mu              sync.Mutex
+	token           string
+	locked          bool
+	keepAliveCancel context.CancelFunc
+	options         *Options
 }
 
 // Options 分布式锁选项
 type Options struct {
-	// Duration 锁的最大持续时间
+	// Duration 锁的最大持续时间。如果小于 2 秒，锁不会启用自动续期。
 	Duration time.Duration
 
 	// Timeout 获取锁超时时间，超过此时间后不再重试并返回错误，小于等于0则表示不会进行等待
@@ -42,7 +49,7 @@ type Options struct {
 // Option 分布式锁选项函数
 type Option func(*Options)
 
-// WithDuration 设置锁最大持续时间
+// WithDuration 设置锁最大持续时间。自动续期要求 duration 大于等于 2 秒。
 func WithDuration(duration time.Duration) Option {
 	return func(opts *Options) {
 		if duration < time.Millisecond {
@@ -177,6 +184,7 @@ func (m *Lock) Unlock(ctx context.Context) error {
 		return ErrLockNotHeld
 	}
 
+	m.stopKeepAlive()
 	success, err := releaseLock(ctx, m.client, m.key, m.token)
 	if err != nil {
 		return err
@@ -190,25 +198,105 @@ func (m *Lock) Unlock(ctx context.Context) error {
 	return nil
 }
 
-// Extend 续约锁
-func (m *Lock) Extend(ctx context.Context) error {
+func (m *Lock) currentToken() (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if !m.locked {
+		return "", false
+	}
+	return m.token, true
+}
+
+func (m *Lock) clearToken(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.token == token {
+		m.stopKeepAlive()
+		m.token = ""
+		m.locked = false
+	}
+}
+
+// KeepAlive 定期续约锁，直到 ctx 取消或续约失败。
+//
+// 调用方需要在成功获取锁后显式调用此方法，Lock/TryLock 不会自动启用后台续约。
+// 启动失败会同步返回错误；启动成功后，后台续约失败会直接停止。
+func (m *Lock) KeepAlive(ctx context.Context) error {
+	if m.options.Duration < kKeepAliveMinDuration {
+		return ErrLockDurationTooShort
+	}
+
+	var delay = m.keepAliveDelay()
+
+	token, ok := m.currentToken()
+	if !ok {
 		return ErrLockNotHeld
 	}
 
-	success, err := extendLock(ctx, m.client, m.key, m.token, m.options.Duration)
+	success, err := extendLock(ctx, m.client, m.key, token, m.options.Duration)
 	if err != nil {
 		return err
 	}
 	if !success {
-		m.token = ""
-		m.locked = false
+		m.clearToken(token)
 		return ErrLockNotHeld
 	}
+
+	keepAliveCtx, keepAliveCancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	if !m.locked || m.token != token {
+		m.mu.Unlock()
+		keepAliveCancel()
+		return ErrLockNotHeld
+	}
+	m.stopKeepAlive()
+	m.keepAliveCancel = keepAliveCancel
+	m.mu.Unlock()
+
+	go func() {
+		var ticker = time.NewTicker(delay)
+		defer ticker.Stop()
+		defer keepAliveCancel()
+
+		for {
+			select {
+			case <-keepAliveCtx.Done():
+				return
+			case <-ticker.C:
+				if keepAliveCtx.Err() != nil {
+					return
+				}
+
+				nSuccess, nErr := extendLock(keepAliveCtx, m.client, m.key, token, m.options.Duration)
+				if nErr != nil {
+					return
+				}
+				if !nSuccess {
+					m.clearToken(token)
+					return
+				}
+			}
+		}
+	}()
+
 	return nil
+}
+
+func (m *Lock) keepAliveDelay() time.Duration {
+	var delay = m.options.Duration / 3
+	if delay < kKeepAliveMinDelay {
+		return kKeepAliveMinDelay
+	}
+	return delay
+}
+
+func (m *Lock) stopKeepAlive() {
+	if m.keepAliveCancel != nil {
+		m.keepAliveCancel()
+		m.keepAliveCancel = nil
+	}
 }
 
 // Lua scripts
