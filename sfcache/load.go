@@ -23,7 +23,7 @@ var loadGroup singleflight.Group
 const (
 	// 默认值要求 LockTimeout 覆盖 fn 执行和 Redis 写入两个阶段。
 	defaultEmptyExpiration = time.Minute * 5
-	defaultRetryDelay      = time.Millisecond * 50
+	defaultRetryDelay      = time.Millisecond * 100
 	defaultLoadTimeout     = time.Second * 2
 	defaultWriteTimeout    = time.Second
 )
@@ -32,7 +32,7 @@ const (
 //
 // 常见配置参考：
 //  1. 快速数据源：LoadTimeout=500ms, WriteTimeout=200ms, RetryDelay=20ms。
-//  2. 普通业务查询：使用默认值，LoadTimeout=2s, WriteTimeout=1s, RetryDelay=50ms。
+//  2. 普通业务查询：使用默认值，LoadTimeout=2s, WriteTimeout=1s, RetryDelay=100ms。
 //  3. 慢数据源：适当增大 LoadTimeout，例如 5s；LockTimeout 会自动提升到 LoadTimeout+WriteTimeout。
 //  4. 高并发热点 key：适当增大 WaitTimeout，让等待者更倾向于等到首个加载结果，而不是提前超时。
 type Options struct {
