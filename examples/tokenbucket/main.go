@@ -2,16 +2,22 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"log"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/smartwalle/dbr/tokenbucket"
+	"github.com/smartwalle/dotenv"
 )
 
 func main() {
+	var env, err = dotenv.Load()
+	if err != nil {
+		log.Fatalln(err)
+	}
+
 	var opt = &redis.Options{}
-	opt.Addr = "127.0.0.1:6379"
-	opt.Password = ""
+	opt.Addr = env.Get("ADDR")
+	opt.Password = env.Get("PASSWORD")
 	opt.DB = 1
 
 	var rClient = redis.NewClient(opt)
@@ -19,6 +25,6 @@ func main() {
 	var limiter = tokenbucket.New(rClient, "dbr:tokenbucket", 10, 1)
 
 	for i := 0; i < 11; i++ {
-		fmt.Println(limiter.Allow(context.Background(), "tb"))
+		log.Println(limiter.Allow(context.Background(), "tb"))
 	}
 }

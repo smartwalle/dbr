@@ -3,70 +3,36 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
+	"log"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/smartwalle/dbr/timer"
+	"github.com/smartwalle/dotenv"
 )
 
 func main() {
-	ctx := context.Background()
-
-	rClient := redis.NewClient(&redis.Options{
-		Addr: "192.168.2.229:6379",
-		DB:   1,
-	})
-	if err := rClient.Ping(ctx).Err(); err != nil {
-		fmt.Println("redis ping error:", err)
-		os.Exit(1)
+	var env, err = dotenv.Load()
+	if err != nil {
+		log.Fatalln(err)
 	}
 
-	task := timer.New(rClient, "timer-demo")
+	var opt = &redis.Options{}
+	opt.Addr = env.Get("ADDR")
+	opt.Password = env.Get("PASSWORD")
+	opt.DB = 1
+
+	var rClient = redis.NewClient(opt)
+	if err = rClient.Ping(context.Background()).Err(); err != nil {
+		log.Fatalln("redis ping error:", err)
+	}
+
+	var task = timer.New(rClient, "timer-demo")
 
 	for i := 0; i < 1000; i++ {
-		if err := task.Schedule(ctx, fmt.Sprintf("%d", i)); err != nil {
-			fmt.Println("schedule error:", err)
+		if err = task.Schedule(context.Background(), fmt.Sprintf("%d", i)); err != nil {
+			log.Println("schedule error:", err)
 			return
 		}
 	}
-	fmt.Println("schedule:", 1000)
-
-	//if err := task.Schedule(ctx, "immediate", timer.WithBody("run now")); err != nil {
-	//	fmt.Println("schedule immediate error:", err)
-	//	return
-	//}
-	//fmt.Println("schedule: immediate")
-	//
-	//if err := task.Schedule(ctx, "delayed", timer.WithDelay(2*time.Second), timer.WithBody("run after 2s")); err != nil {
-	//	fmt.Println("schedule delayed error:", err)
-	//	return
-	//}
-	//fmt.Println("schedule: delayed")
-	//
-	//if err := task.Schedule(ctx, "update", timer.WithDelay(10*time.Second), timer.WithBody("updated to 1s")); err != nil {
-	//	fmt.Println("schedule update error:", err)
-	//	return
-	//}
-	//if err := task.Schedule(ctx, "update", timer.WithDelay(time.Second), timer.WithBody("updated to 1s")); err != nil {
-	//	fmt.Println("schedule update error:", err)
-	//	return
-	//}
-	//fmt.Println("schedule update: update")
-	//
-	//if err := task.Schedule(ctx, "cancel", timer.WithDelay(3*time.Second), timer.WithBody("will be canceled")); err != nil {
-	//	fmt.Println("schedule cancel error:", err)
-	//	return
-	//}
-	//ok, err := task.Cancel(ctx, "cancel")
-	//if err != nil {
-	//	fmt.Println("cancel error:", err)
-	//	return
-	//}
-	//fmt.Println("cancel:", ok)
-
-	//if err := task.Schedule(ctx, "another", timer.WithDelay(time.Second), timer.WithBody("another timer")); err != nil {
-	//	fmt.Println("schedule another error:", err)
-	//	return
-	//}
-	//fmt.Println("schedule: another")
+	log.Println("schedule:", 1000)
 }
