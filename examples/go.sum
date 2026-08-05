@@ -18,6 +18,8 @@ github.com/redis/go-redis/v9 v9.21.0 h1:FPBE4hhbAke+TLmcY3WkpbDffJEomdqPn3HYiqAt
 github.com/redis/go-redis/v9 v9.21.0/go.mod h1:v/M13XI1PVCDcm01VtPFOADfZtHf8YW3baQf57KlIkA=
 github.com/smartwalle/dotenv v0.0.1 h1:VlmjatTS+IY8MeIn/r4j6jJf/bQfpPXWGS2SM+srvYg=
 github.com/smartwalle/dotenv v0.0.1/go.mod h1:INASjIQnI0WoznQxUPijuWUC2E4lMQGEcYgJwvt4Ysg=
+github.com/smartwalle/dotenv v0.0.2 h1:G254Exap7qvoqBUlfTqA2FbyZPQM989Pq2qgeR81OxA=
+github.com/smartwalle/dotenv v0.0.2/go.mod h1:INASjIQnI0WoznQxUPijuWUC2E4lMQGEcYgJwvt4Ysg=
 github.com/stretchr/testify v1.3.0 h1:TivCn/peBQ7UY8ooIcPgZFpTNSz0Q2U6UrFlUfqbe0Q=
 github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=
 github.com/zeebo/xxh3 v1.1.0 h1:s7DLGDK45Dyfg7++yxI0khrfwq9661w9EN78eP/UZVs=
