@@ -289,7 +289,7 @@ func (timer *Timer) Start(ctx context.Context) error {
 		for _, message := range result.messages {
 			timer.inFlight.Add(1)
 			timer.wg.Add(1)
-			go timer.handleMessage(ctx, message)
+			timer.handleMessage(ctx, message)
 		}
 
 		if len(result.messages) < available {
