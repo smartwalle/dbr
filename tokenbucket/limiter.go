@@ -35,7 +35,7 @@ func (limiter *Limiter) Allow(ctx context.Context, keys ...string) bool {
 	var scriptKeys = []string{
 		strings.Join(paths, ":"),
 	}
-	var scriptArgs = []interface{}{
+	var scriptArgs = []any{
 		time.Now().Unix(),
 		limiter.capacity,
 		limiter.rate,
