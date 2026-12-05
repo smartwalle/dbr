@@ -12,10 +12,20 @@ import (
 )
 
 var (
-	ErrLockFailed           = errors.New("failed to acquire lock")
-	ErrLockNotHeld          = errors.New("lock not held")
-	ErrLockAlreadyHeld      = errors.New("lock already held")
-	ErrLockDurationTooShort = errors.New("lock duration too short")
+	// ErrLockFailed 表示获取锁失败。
+	// 常见原因：锁已被其它持有者持有，或者在超时时间内一直没有获取成功。
+	ErrLockFailed = errors.New("redislock: failed to acquire lock")
+
+	// ErrLockNotHeld 表示当前没有持有锁，无法释放或续约。
+	// 常见原因：锁已经过期，或者已经释放过。
+	ErrLockNotHeld = errors.New("redislock: lock not held")
+
+	// ErrLockAlreadyHeld 表示当前已经持有锁，不能重复获取。
+	ErrLockAlreadyHeld = errors.New("redislock: lock already held")
+
+	// ErrLockDurationTooShort 表示锁的持续时间太短，不满足自动续约的最小要求。
+	// 自动续约要求 Duration 大于等于 2 秒。
+	ErrLockDurationTooShort = errors.New("redislock: lock duration too short")
 )
 
 const (

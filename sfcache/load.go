@@ -12,10 +12,10 @@ import (
 )
 
 // ErrNotFound 表示数据源中不存在该 key。fn 返回该错误时，Load 会写入 emptyKey 作为负面缓存。
-var ErrNotFound = errors.New("not found")
+var ErrNotFound = errors.New("sfcache: not found")
 
 // ErrStaleResult 表示本次加载结果已经失效，不能再写入缓存。
-var ErrStaleResult = errors.New("stale result")
+var ErrStaleResult = errors.New("sfcache: stale result")
 
 // loadGroup 合并同一进程内同一 client/key 的并发加载请求，降低 Redis 锁和数据源压力。
 var loadGroup singleflight.Group
