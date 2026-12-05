@@ -72,10 +72,7 @@ func (scheduler *Scheduler) consume(ctx context.Context, handlerCtx context.Cont
 			return
 		}
 
-		limit := count
-		if limit > scheduler.batchSize {
-			limit = scheduler.batchSize
-		}
+		limit := min(count, scheduler.batchSize)
 
 		result, err := scheduler.acquire(ctx, limit)
 		if err != nil {
@@ -133,7 +130,7 @@ func (scheduler *Scheduler) reserveSlots(ctx context.Context) (int, bool) {
 
 // releaseSlots 归还指定数量的处理槽位。
 func (scheduler *Scheduler) releaseSlots(count int) {
-	for i := 0; i < count; i++ {
+	for range count {
 		<-scheduler.slots
 	}
 }
@@ -331,10 +328,7 @@ func (scheduler *Scheduler) requeue(ctx context.Context, limit int) (int, error)
 // 避免处理耗时超过租约时消息被回收并重复投递。
 func (scheduler *Scheduler) runRenewer(ctx context.Context) {
 	// 续期必须明显早于租约到期，否则消息会被误判为超时。
-	interval := scheduler.leaseDuration / 3
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
-	}
+	interval := max(scheduler.leaseDuration/3, 200*time.Millisecond)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -362,10 +356,7 @@ func (scheduler *Scheduler) renewLeases(ctx context.Context) {
 	// 分批续期，避免参数过多
 	const chunkSize = 128
 	for start := 0; start < len(messages); start += chunkSize {
-		end := start + chunkSize
-		if end > len(messages) {
-			end = len(messages)
-		}
+		end := min(start+chunkSize, len(messages))
 
 		args := make([]any, 0, (end-start)*2+2)
 		args = append(args, scheduler.leaseDuration.Milliseconds(), scheduler.msgKeyPrefix)
