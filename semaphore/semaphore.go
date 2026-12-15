@@ -4,7 +4,11 @@
 // 典型用法是保护一个下游资源：比如同时最多允许 20 个实例在调用某个第三方接口。
 //
 // 所有实例按信号量名字共用同一个许可集合，容量对所有实例生效。
-// 容量是每个实例自己的参数，共用同一个名字的实例必须配置相同的容量。
+// 容量只保存在 Redis 里一份：构造时传入的是初始容量，Redis 里还没有记录容量时写入一次，
+// 之后只有 UpdateLimit 能改，所有实例看到的都是同一个容量。
+// 共用同一个信号量的实例应该配相同的初始容量，先写入的实例决定实际生效的值。
+// 记录的容量拿不到或者不合法时按初始容量兜底。
+// 调小容量不会踢掉已经在跑的许可，这些许可跑完之后新的申请才会被放行。
 //
 // 许可带租约，用法上有两点：
 //
@@ -23,7 +27,9 @@ package semaphore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,6 +48,13 @@ var (
 	// ErrPermitNotHeld 表示这份许可已经不属于当前持有者了。
 	// 常见原因：租约已经过期，或者许可已经被释放过。
 	ErrPermitNotHeld = errors.New("semaphore: permit not held")
+
+	// ErrInvalidLimit 表示传入的容量不合法，容量必须大于 0。
+	ErrInvalidLimit = errors.New("semaphore: limit must be positive")
+
+	// ErrLimitNotAvailable 表示 Redis 里记录的容量不可用。
+	// 常见原因：容量被绕过接口改成了非法的值。
+	ErrLimitNotAvailable = errors.New("semaphore: limit is not available")
 )
 
 const (
@@ -107,9 +120,12 @@ func defaultOptions() *Options {
 // Semaphore 是分布式信号量。
 type Semaphore struct {
 	client redis.UniversalClient
-	limit  int
-	key    string
-	opts   *Options
+	// initialLimit 是初始容量。
+	// Redis 里还没有记录容量时它会被写入一次，之后只有 UpdateLimit 能改。
+	initialLimit int
+	key          string
+	limitKey     string
+	opts         *Options
 }
 
 // Permit 是一份已经获取到的许可，只能释放一次。
@@ -121,7 +137,11 @@ type Permit struct {
 // New 创建一个分布式信号量。
 //
 // name 是信号量的名字，共用同一个信号量的实例必须传一样的名字，为空时使用默认名字。
-// limit 是容量，也就是同一时刻最多允许多少个持有者，小于等于 0 时使用默认容量。
+// limit 是初始容量，也就是同一时刻最多允许多少个持有者，小于等于 0 时使用默认容量。
+//
+// 容量只保存在 Redis 里一份：Redis 里还没有记录容量时，初始容量会被写入一次并固定下来，
+// 之后只有 UpdateLimit 能改，所有实例看到的都是同一个容量。
+// 共用同一个信号量的实例应该配相同的初始容量，先写入的实例决定实际生效的值。
 func New(client redis.UniversalClient, name string, limit int, opts ...Option) *Semaphore {
 	options := defaultOptions()
 	for _, opt := range opts {
@@ -138,10 +158,11 @@ func New(client redis.UniversalClient, name string, limit int, opts ...Option) *
 	}
 
 	return &Semaphore{
-		client: client,
-		limit:  limit,
-		key:    internal.PermitsKey(name),
-		opts:   options,
+		client:       client,
+		initialLimit: limit,
+		key:          internal.PermitsKey(name),
+		limitKey:     internal.LimitKey(name),
+		opts:         options,
 	}
 }
 
@@ -250,6 +271,44 @@ func (s *Semaphore) Renew(ctx context.Context, permit *Permit) error {
 	return nil
 }
 
+// UpdateLimit 修改信号量的容量。
+//
+// 容量保存在 Redis 里，所有共用同一个信号量的实例立刻看到新值，不需要重启。
+// 容量必须大于 0，小于等于 0 返回 ErrInvalidLimit。
+//
+// 调大容量立刻生效，下一次申请就能拿到许可。
+// 调小容量不会踢掉已经在跑的许可：这些许可继续跑完，新的申请被挡到当前占用低于新容量为止。
+func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
+	if limit <= 0 {
+		return ErrInvalidLimit
+	}
+
+	return s.client.Set(ctx, s.limitKey, limit, 0).Err()
+}
+
+// Limit 返回当前生效的容量。
+//
+// 容量只保存在 Redis 里一份，所有实例读到的都是同一个值。
+// Redis 里还没有记录容量时，这里会把初始容量写入一次，返回的就是写入后的值。
+// 记录的容量不合法时按初始容量兜底。
+func (s *Semaphore) Limit(ctx context.Context) (int, error) {
+	value, err := internal.LimitScript.Run(ctx, s.client,
+		[]string{s.limitKey}, s.initialLimit).Text()
+	if err != nil {
+		return 0, err
+	}
+
+	limit, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("semaphore: invalid limit value %q: %w", value, err)
+	}
+	if limit <= 0 {
+		return 0, fmt.Errorf("semaphore: invalid limit value %q", value)
+	}
+
+	return limit, nil
+}
+
 // Count 返回当前还在有效期内的许可数量，也就是此刻的实际占用数，用于监控和降级判断。
 func (s *Semaphore) Count(ctx context.Context) (int, error) {
 	return internal.CountScript.Run(ctx, s.client,
@@ -261,10 +320,13 @@ func (s *Semaphore) Count(ctx context.Context) (int, error) {
 // 拿到许可返回 permit，没有名额返回 (nil, nil)。
 func (s *Semaphore) tryAcquire(ctx context.Context, token string) (*Permit, error) {
 	result, err := internal.AcquireScript.Run(ctx, s.client,
-		[]string{s.key},
-		s.limit, s.opts.Lease.Milliseconds(), token).Int()
+		[]string{s.key, s.limitKey},
+		s.initialLimit, s.opts.Lease.Milliseconds(), token).Int()
 	if err != nil {
 		return nil, err
+	}
+	if result == -1 {
+		return nil, ErrLimitNotAvailable
 	}
 	if result != 1 {
 		return nil, nil
