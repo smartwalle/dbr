@@ -2,6 +2,7 @@ package delaytask
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -38,7 +39,7 @@ func (scheduler *Scheduler) DeadMessages(ctx context.Context, limit int) ([]*Mes
 	for _, id := range ids {
 		cmds = append(cmds, pipe.HMGet(ctx, internal.MessageKey(scheduler.queue, id), "body", "attempts"))
 	}
-	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return nil, err
 	}
 
