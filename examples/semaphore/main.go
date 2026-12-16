@@ -32,7 +32,8 @@ func main() {
 	}
 
 	// 所有实例共用同一个许可集合，这里限制同时最多 3 个任务在执行。
-	sem := semaphore.New(rClient, "semaphore-demo", 3,
+	sem := semaphore.New(rClient, "semaphore-demo",
+		semaphore.WithLimit(3),
 		semaphore.WithLease(30*time.Second),
 	)
 

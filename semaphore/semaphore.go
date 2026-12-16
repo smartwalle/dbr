@@ -78,8 +78,12 @@ const (
 	releaseTimeout = 2 * time.Second
 )
 
-// Options 定义信号量的租约和等待策略。
+// Options 定义信号量的容量、租约和等待策略。
 type Options struct {
+	// Limit 初始容量，也就是同一时刻最多允许多少个持有者。
+	// Redis 里还没有记录容量时它会被写入一次，之后只有 UpdateLimit 能改。
+	Limit int
+
 	// Lease 许可的租约时长，按毫秒计算。零值表示使用默认租约（30 秒）。
 	Lease time.Duration
 
@@ -89,6 +93,17 @@ type Options struct {
 
 // Option 修改信号量的配置。
 type Option func(*Options)
+
+// WithLimit 设置初始容量，也就是同一时刻最多允许多少个持有者。
+// 小于等于 0 的值不生效，容量必须大于 0。
+func WithLimit(limit int) Option {
+	return func(opts *Options) {
+		if limit <= 0 {
+			return
+		}
+		opts.Limit = limit
+	}
+}
 
 // WithLease 设置许可的租约时长，小于等于 0 的值不生效。
 func WithLease(lease time.Duration) Option {
@@ -112,6 +127,7 @@ func WithRetryDelay(delay time.Duration) Option {
 
 func defaultOptions() *Options {
 	return &Options{
+		Limit:      defaultLimit,
 		Lease:      defaultLease,
 		RetryDelay: defaultRetryDelay,
 	}
@@ -119,13 +135,10 @@ func defaultOptions() *Options {
 
 // Semaphore 是分布式信号量。
 type Semaphore struct {
-	client redis.UniversalClient
-	// initialLimit 是初始容量。
-	// Redis 里还没有记录容量时它会被写入一次，之后只有 UpdateLimit 能改。
-	initialLimit int
-	key          string
-	limitKey     string
-	opts         *Options
+	client   redis.UniversalClient
+	key      string
+	limitKey string
+	opts     *Options
 }
 
 // Permit 是一份已经获取到的许可，只能释放一次。
@@ -137,12 +150,12 @@ type Permit struct {
 // New 创建一个分布式信号量。
 //
 // name 是信号量的名字，共用同一个信号量的实例必须传一样的名字，为空时使用默认名字。
-// limit 是初始容量，也就是同一时刻最多允许多少个持有者，小于等于 0 时使用默认容量。
+// 初始容量用 WithLimit 设置，也就是同一时刻最多允许多少个持有者，默认是 1。
 //
 // 容量只保存在 Redis 里一份：Redis 里还没有记录容量时，初始容量会被写入一次并固定下来，
 // 之后只有 UpdateLimit 能改，所有实例看到的都是同一个容量。
 // 共用同一个信号量的实例应该配相同的初始容量，先写入的实例决定实际生效的值。
-func New(client redis.UniversalClient, name string, limit int, opts ...Option) *Semaphore {
+func New(client redis.UniversalClient, name string, opts ...Option) *Semaphore {
 	options := defaultOptions()
 	for _, opt := range opts {
 		if opt != nil {
@@ -153,16 +166,12 @@ func New(client redis.UniversalClient, name string, limit int, opts ...Option) *
 	if name == "" {
 		name = defaultName
 	}
-	if limit <= 0 {
-		limit = defaultLimit
-	}
 
 	return &Semaphore{
-		client:       client,
-		initialLimit: limit,
-		key:          internal.PermitsKey(name),
-		limitKey:     internal.LimitKey(name),
-		opts:         options,
+		client:   client,
+		key:      internal.PermitsKey(name),
+		limitKey: internal.LimitKey(name),
+		opts:     options,
 	}
 }
 
@@ -180,7 +189,7 @@ func (s *Semaphore) Acquire(ctx context.Context, timeout time.Duration) (*Permit
 	// 轮询期间复用同一个 timer 和同一个 token：
 	// token 只在拿到许可时才会写进 Redis，没拿到的那次什么都没写。
 	token := uuid.NewString()
-	timer := time.NewTimer(s.nextDelay())
+	timer := time.NewTimer(s.nextWait())
 	defer timer.Stop()
 
 	deadline := time.Now().Add(timeout)
@@ -206,7 +215,7 @@ func (s *Semaphore) Acquire(ctx context.Context, timeout time.Duration) (*Permit
 			return nil, ErrAcquireTimeout
 		}
 
-		timer.Reset(s.nextDelay())
+		timer.Reset(s.nextWait())
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -293,7 +302,7 @@ func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
 // 记录的容量不合法时按初始容量兜底。
 func (s *Semaphore) Limit(ctx context.Context) (int, error) {
 	value, err := internal.LimitScript.Run(ctx, s.client,
-		[]string{s.limitKey}, s.initialLimit).Text()
+		[]string{s.limitKey}, s.opts.Limit).Text()
 	if err != nil {
 		return 0, err
 	}
@@ -321,7 +330,7 @@ func (s *Semaphore) Count(ctx context.Context) (int, error) {
 func (s *Semaphore) tryAcquire(ctx context.Context, token string) (*Permit, error) {
 	result, err := internal.AcquireScript.Run(ctx, s.client,
 		[]string{s.key, s.limitKey},
-		s.initialLimit, s.opts.Lease.Milliseconds(), token).Int()
+		s.opts.Limit, s.opts.Lease.Milliseconds(), token).Int()
 	if err != nil {
 		return nil, err
 	}
@@ -334,8 +343,8 @@ func (s *Semaphore) tryAcquire(ctx context.Context, token string) (*Permit, erro
 	return &Permit{token: token}, nil
 }
 
-// nextDelay 返回下一次尝试之前的等待时长，在轮询间隔的一半到间隔本身之间抖动。
-func (s *Semaphore) nextDelay() time.Duration {
+// nextWait 返回下一次尝试之前的等待时长，在轮询间隔的一半到间隔本身之间抖动。
+func (s *Semaphore) nextWait() time.Duration {
 	delay := s.opts.RetryDelay
 	half := delay / 2
 	if half <= 0 {
