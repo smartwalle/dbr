@@ -140,9 +140,11 @@ func (scheduler *Scheduler) dispatch(ctx context.Context, handlerCtx context.Con
 	for _, message := range messages {
 		scheduler.handlers.Add(1)
 		scheduler.processing.Add(1)
-		// 在启动协程之前登记，保证从领取到处理完成期间租约都能被续期。
+		// 在交给执行器之前登记，保证从领取到处理完成期间租约都能被续期。
 		scheduler.addInflight(message.id, message.token)
-		go scheduler.execute(ctx, handlerCtx, message)
+		scheduler.executor(func() {
+			scheduler.execute(ctx, handlerCtx, message)
+		})
 	}
 	// 占用槽位多于实际领取到的消息数时，归还多余的槽位。
 	if extra := reserved - len(messages); extra > 0 {

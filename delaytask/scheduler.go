@@ -57,6 +57,11 @@ const maxMessageIdLength = 36
 // 5000 条大约是几毫秒的删除量。
 const purgeBatchSize = 5000
 
+// defaultExecutor 是默认的执行器：每条消息新建一个协程处理。
+func defaultExecutor(fn func()) {
+	go fn()
+}
+
 // State 表示 Scheduler 的生命周期状态。
 type State int32
 
@@ -173,6 +178,25 @@ func WithMaxBodySize(size int) Option {
 	}
 }
 
+// WithExecutor 设置消息处理的执行器。
+//
+// 默认由本包自己创建协程执行消息处理函数，并发度由 WithMaxInFlight 限制。
+// 传入自己的执行器（例如协程池）可以把消息处理挪到独立的协程里执行，
+// 由执行器决定任务的排队方式；并发度仍然不会超过 WithMaxInFlight，
+// 因为本包只有拿到处理槽位之后才会把消息交给执行器。
+//
+// 执行器必须执行传入的函数：消息的确认、失败重投都发生在那个函数里，
+// 没有执行的消息只能等租约到期后重新投递。
+// 它也不应该长时间阻塞，否则会拖住领取消息的调度循环。
+func WithExecutor(executor func(fn func())) Option {
+	return func(scheduler *Scheduler) {
+		if executor == nil {
+			return
+		}
+		scheduler.executor = executor
+	}
+}
+
 // WithCommandTimeout 设置单次 Redis 命令的超时时间，默认 5s。
 //
 // 这是本包唯一自带的超时：它只约束 Redis 命令本身，
@@ -227,6 +251,9 @@ type Scheduler struct {
 	errorHook atomic.Value
 	panicHook atomic.Value
 
+	// executor 决定消息处理函数在哪个协程里执行，默认是新建一个协程。
+	executor func(func())
+
 	maxInFlight     int
 	batchSize       int
 	maxBodySize     int
@@ -277,6 +304,7 @@ func New(client redis.UniversalClient, queue string, opts ...Option) *Scheduler 
 		retryBackoff:    5 * time.Second,
 		maxRetryBackoff: 5 * time.Minute,
 		commandTimeout:  5 * time.Second,
+		executor:        defaultExecutor,
 		inFlightIds:     map[string]string{},
 	}
 	for _, opt := range opts {
