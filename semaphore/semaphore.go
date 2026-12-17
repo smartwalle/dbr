@@ -17,7 +17,8 @@
 //
 // 持有者还活着但租约过期时，许可会被别人拿走，并发数会短暂超过上限。
 // 任务执行时间不确定时，要么把租约设得比任务最长执行时间更宽，
-// 要么在执行期间定期调用 Renew 续租。
+// 要么在执行期间定期调用 Renew 续租，
+// 要么调用 KeepAlive 让它在后台自动续租。
 //
 // 租约到期时间用 Redis 服务端时间计算，不受实例之间时钟偏差影响。
 //
@@ -30,6 +31,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -55,6 +57,10 @@ var (
 	// ErrLimitNotAvailable 表示 Redis 里记录的容量不可用。
 	// 常见原因：容量被绕过接口改成了非法的值。
 	ErrLimitNotAvailable = errors.New("semaphore: limit is not available")
+
+	// ErrLeaseTooShort 表示租约时长太短，不满足后台续租的最小要求。
+	// 后台续租要求 Lease 大于等于 2 秒。
+	ErrLeaseTooShort = errors.New("semaphore: lease too short")
 )
 
 const (
@@ -76,6 +82,14 @@ const (
 	// releaseTimeout 是 Release 的最长等待时间。Release 用独立的 context，
 	// 不受调用方 context 取消影响。
 	releaseTimeout = 2 * time.Second
+
+	// defaultKeepAliveMinLease 是启用后台续租要求的最小租约时长。
+	// 租约小于它时调用 KeepAlive 返回 ErrLeaseTooShort。
+	defaultKeepAliveMinLease = 2 * time.Second
+
+	// defaultKeepAliveMinDelay 是后台续租的最小间隔，
+	// 实际间隔取租约时长的三分之一和它的较大值。
+	defaultKeepAliveMinDelay = defaultKeepAliveMinLease / 3
 )
 
 // Options 定义信号量的容量、租约和等待策略。
@@ -147,6 +161,31 @@ type Semaphore struct {
 // 释放之后再调用 Release 或 Renew 返回 ErrPermitNotHeld。
 type Permit struct {
 	token string
+
+	// mu 保护 cancel：它由调用方和后台续租的协程共同访问。
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+// setKeepAliveCancel 记录后台续租的取消函数。
+// 重复启动后台续租时先取消上一个，避免两个协程同时续同一份许可。
+func (p *Permit) setKeepAliveCancel(cancel context.CancelFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cancel != nil {
+		p.cancel()
+	}
+	p.cancel = cancel
+}
+
+// stopKeepAlive 停止这份许可的后台续租。
+func (p *Permit) stopKeepAlive() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cancel != nil {
+		p.cancel()
+		p.cancel = nil
+	}
 }
 
 // New 创建一个分布式信号量。
@@ -248,6 +287,9 @@ func (s *Semaphore) Release(ctx context.Context, permit *Permit) error {
 		return ErrPermitNotHeld
 	}
 
+	// 许可要还回去了，先停掉它的后台续租。
+	permit.stopKeepAlive()
+
 	// 用独立的 context：调用方的 context 取消时也要把许可还回去。
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer cancel()
@@ -280,6 +322,63 @@ func (s *Semaphore) Renew(ctx context.Context, permit *Permit) error {
 		return ErrPermitNotHeld
 	}
 	return nil
+}
+
+// KeepAlive 为许可启动后台续租，直到 ctx 取消或续租失败。
+//
+// 调用方需要在成功获取许可后显式调用此方法，Acquire/TryAcquire 不会自动启用后台续租。
+// 启动失败会同步返回错误；启动成功后，后台续租失败会直接停止。
+//
+// 租约必须不小于 2 秒，否则返回 ErrLeaseTooShort。
+// 后台续租只延长租约，不负责归还许可：许可用完仍然要调用 Release。
+func (s *Semaphore) KeepAlive(ctx context.Context, permit *Permit) error {
+	if permit == nil {
+		return ErrPermitNotHeld
+	}
+	if s.opts.Lease < defaultKeepAliveMinLease {
+		return ErrLeaseTooShort
+	}
+
+	// 先同步续租一次：续不上就当场返回错误，不启动后台协程。
+	if err := s.Renew(ctx, permit); err != nil {
+		return err
+	}
+
+	keepAliveCtx, keepAliveCancel := context.WithCancel(ctx)
+	permit.setKeepAliveCancel(keepAliveCancel)
+
+	go func() {
+		var ticker = time.NewTicker(s.keepAliveDelay())
+		defer ticker.Stop()
+		defer keepAliveCancel()
+
+		for {
+			select {
+			case <-keepAliveCtx.Done():
+				return
+			case <-ticker.C:
+				if keepAliveCtx.Err() != nil {
+					return
+				}
+				// 续租失败（Redis 出错，或者许可已经不属于当前持有者）就停止续租。
+				// 许可有没有失效，调用方在 Release 或 Renew 的返回值里能看到。
+				if err := s.Renew(keepAliveCtx, permit); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	return nil
+}
+
+// keepAliveDelay 返回后台续租的间隔，取租约时长的三分之一和最小间隔的较大值。
+func (s *Semaphore) keepAliveDelay() time.Duration {
+	var delay = s.opts.Lease / 3
+	if delay < defaultKeepAliveMinDelay {
+		return defaultKeepAliveMinDelay
+	}
+	return delay
 }
 
 // UpdateLimit 修改信号量的容量。
