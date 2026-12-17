@@ -68,7 +68,7 @@ const (
 	defaultLease = 30 * time.Second
 
 	// defaultRetryDelay 是等待许可时的默认轮询间隔。
-	defaultRetryDelay = 50 * time.Millisecond
+	defaultRetryDelay = 20 * time.Millisecond
 
 	// defaultAcquireTimeout 是 Acquire 的默认最长等待时间，timeout 小于等于 0 时使用。
 	defaultAcquireTimeout = 5 * time.Second
