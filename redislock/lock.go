@@ -29,8 +29,28 @@ var (
 )
 
 const (
-	kKeepAliveMinDuration = 2 * time.Second
-	kKeepAliveMinDelay    = kKeepAliveMinDuration / 3
+	// defaultDuration 是锁的默认最长持续时间。
+	// 默认配置下满足自动续期的时长要求，可以直接调用 KeepAlive。
+	defaultDuration = 2 * time.Second
+
+	// defaultTimeout 是获取锁的默认最长等待时间。
+	// 超过这个时间还没有拿到锁就返回 ErrLockFailed。
+	defaultTimeout = 5 * time.Second
+
+	// defaultRetryDelay 是获取锁失败后的默认重试间隔。
+	defaultRetryDelay = 20 * time.Millisecond
+
+	// defaultKeepAliveDuration 是锁的默认时长，同时也是启用自动续期的下限：
+	// 锁时长小于它时调用 KeepAlive 返回 ErrLockDurationTooShort。
+	defaultKeepAliveDuration = 2 * time.Second
+
+	// defaultKeepAliveDelay 是自动续期的间隔下限，
+	// 实际间隔取锁时长的三分之一和它的较大值。
+	defaultKeepAliveDelay = defaultKeepAliveDuration / 3
+
+	// releaseTimeout 是释放锁的最长等待时间。
+	// 释放锁用独立的 context，不受调用方 context 取消影响。
+	releaseTimeout = 2 * time.Second
 )
 
 // Lock 分布式锁
@@ -46,34 +66,37 @@ type Lock struct {
 
 // Options 分布式锁选项
 type Options struct {
-	// Duration 锁的最大持续时间。如果小于 2 秒，锁不会启用自动续期。
+	// Duration 锁的最大持续时间，默认 2 秒。如果小于 2 秒，锁不会启用自动续期。
 	Duration time.Duration
 
-	// Timeout 获取锁超时时间，超过此时间后不再重试并返回错误，小于等于0则表示不会进行等待
+	// Timeout 获取锁超时时间，默认 5 秒。
+	// 超过此时间后不再重试并返回错误，小于等于 0 则表示不会进行等待。
 	Timeout time.Duration
 
-	// RetryDelay 重试间隔
+	// RetryDelay 重试间隔，默认 20 毫秒。
 	RetryDelay time.Duration
 }
 
 // Option 分布式锁选项函数
 type Option func(*Options)
 
-// WithDuration 设置锁最大持续时间。自动续期要求 duration 大于等于 2 秒。
+// WithDuration 设置锁最大持续时间，默认 2 秒。
+// 自动续期要求 duration 大于等于 2 秒；小于 1 毫秒的值按默认时长处理。
 func WithDuration(duration time.Duration) Option {
 	return func(opts *Options) {
 		if duration < time.Millisecond {
-			duration = time.Millisecond * 100
+			duration = defaultDuration
 		}
 		opts.Duration = duration
 	}
 }
 
-// WithRetryDelay 设置重试间隔
+// WithRetryDelay 设置重试间隔，默认 20 毫秒。
+// 小于 1 毫秒的值按默认间隔处理。
 func WithRetryDelay(delay time.Duration) Option {
 	return func(opts *Options) {
-		if delay <= 0 {
-			delay = time.Millisecond * 50
+		if delay < time.Millisecond {
+			delay = defaultRetryDelay
 		}
 		opts.RetryDelay = delay
 	}
@@ -89,9 +112,9 @@ func WithTimeout(timeout time.Duration) Option {
 // defaultOptions 默认选项
 func defaultOptions() *Options {
 	return &Options{
-		Duration:   2 * time.Second,        // 默认最大持续时间2秒
-		Timeout:    5 * time.Second,        // 默认最大等待5秒
-		RetryDelay: 100 * time.Millisecond, // 默认重试延迟100毫秒
+		Duration:   defaultDuration,
+		Timeout:    defaultTimeout,
+		RetryDelay: defaultRetryDelay,
 	}
 }
 
@@ -234,7 +257,7 @@ func (m *Lock) clearToken(token string) {
 // 调用方需要在成功获取锁后显式调用此方法，Lock/TryLock 不会自动启用后台续约。
 // 启动失败会同步返回错误；启动成功后，后台续约失败会直接停止。
 func (m *Lock) KeepAlive(ctx context.Context) error {
-	if m.options.Duration < kKeepAliveMinDuration {
+	if m.options.Duration < defaultKeepAliveDuration {
 		return ErrLockDurationTooShort
 	}
 
@@ -296,8 +319,8 @@ func (m *Lock) KeepAlive(ctx context.Context) error {
 
 func (m *Lock) keepAliveDelay() time.Duration {
 	var delay = m.options.Duration / 3
-	if delay < kKeepAliveMinDelay {
-		return kKeepAliveMinDelay
+	if delay < defaultKeepAliveDelay {
+		return defaultKeepAliveDelay
 	}
 	return delay
 }
@@ -347,7 +370,7 @@ func acquireLock(ctx context.Context, client redis.UniversalClient, key, token s
 
 // releaseLock 释放锁
 func releaseLock(ctx context.Context, client redis.UniversalClient, key, token string) (bool, error) {
-	releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second*2)
+	releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer releaseCancel()
 
 	result, err := releaseScript.Run(releaseCtx, client, []string{key}, token).Int()

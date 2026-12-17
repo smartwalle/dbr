@@ -21,18 +21,29 @@ var ErrStaleResult = errors.New("sfcache: stale result")
 var loadGroup singleflight.Group
 
 const (
-	// 默认值要求 LockTimeout 覆盖 fn 执行和 Redis 写入两个阶段。
-	defaultEmptyExpiration = time.Minute * 5
-	defaultRetryDelay      = time.Millisecond * 100
-	defaultLoadTimeout     = time.Second * 2
-	defaultWriteTimeout    = time.Second
+	// defaultEmptyExpiration 是空结果负面缓存的默认过期时间。
+	// 数据源确认不存在时写入的 emptyKey 按它过期，避免不存在的 key 反复回源。
+	defaultEmptyExpiration = 5 * time.Minute
+
+	// defaultRetryDelay 是没有拿到分布式锁时的默认轮询间隔。
+	defaultRetryDelay = 20 * time.Millisecond
+
+	// defaultLoadTimeout 是 fn 从数据源加载数据的默认超时时间。
+	defaultLoadTimeout = 2 * time.Second
+
+	// defaultWriteTimeout 是写入真实缓存或 emptyKey 的默认超时时间。
+	defaultWriteTimeout = time.Second
+
+	// releaseTimeout 是释放分布式锁的最长等待时间。
+	// 释放锁用独立的 context，不受调用方 context 取消影响。
+	releaseTimeout = 2 * time.Second
 )
 
 // Options 定义 Load 的缓存、等待和超时策略。
 //
 // 常见配置参考：
 //  1. 快速数据源：LoadTimeout=500ms, WriteTimeout=200ms, RetryDelay=20ms。
-//  2. 普通业务查询：使用默认值，LoadTimeout=2s, WriteTimeout=1s, RetryDelay=100ms。
+//  2. 普通业务查询：使用默认值，LoadTimeout=2s, WriteTimeout=1s, RetryDelay=20ms。
 //  3. 慢数据源：适当增大 LoadTimeout，例如 5s；LockTimeout 会自动提升到 LoadTimeout+WriteTimeout。
 //  4. 高并发热点 key：适当增大 WaitTimeout，让等待者更倾向于等到首个加载结果，而不是提前超时。
 type Options struct {
@@ -40,19 +51,21 @@ type Options struct {
 	Expiration time.Duration
 
 	// EmptyExpiration 空结果在 Redis 中的过期时间。fn 返回 ErrNotFound 时会写入 emptyKey。
+	// 默认 5 分钟。
 	EmptyExpiration time.Duration
 
-	// RetryDelay 获取锁失败后的重试间隔。
+	// RetryDelay 获取锁失败后的重试间隔。默认 20 毫秒。
 	RetryDelay time.Duration
 
-	// LoadTimeout fn 从数据源加载数据的超时时间。
+	// LoadTimeout fn 从数据源加载数据的超时时间。默认 2 秒。
 	LoadTimeout time.Duration
 
-	// WriteTimeout 写入真实缓存或 emptyKey 的超时时间。
+	// WriteTimeout 写入真实缓存或 emptyKey 的超时时间。默认 1 秒。
 	WriteTimeout time.Duration
 
 	// LockTimeout 分布式锁的租约时间，应覆盖 LoadTimeout 和 WriteTimeout。
 	// 如果配置值小于 LoadTimeout+WriteTimeout，会被提升到该最小值。
+	// 未配置时默认取 LoadTimeout+WriteTimeout。
 	LockTimeout time.Duration
 
 	// WaitTimeout 等待其它加载者写入缓存的最长时间。
@@ -64,36 +77,53 @@ type Options struct {
 type Option func(opts *Options)
 
 // WithExpiration 设置真实数据在 Redis 中的过期时间。
+// 零值表示不过期，其它时长不做修正。
 func WithExpiration(expiration time.Duration) Option {
 	return func(opts *Options) {
 		opts.Expiration = expiration
 	}
 }
 
-// WithEmptyExpiration 设置空结果负面缓存的过期时间。
+// WithEmptyExpiration 设置空结果负面缓存的过期时间，默认 5 分钟。
+// 小于 1 毫秒的值按默认过期时间处理。
 func WithEmptyExpiration(expiration time.Duration) Option {
 	return func(opts *Options) {
+		if expiration < time.Millisecond {
+			expiration = defaultEmptyExpiration
+		}
 		opts.EmptyExpiration = expiration
 	}
 }
 
-// WithRetryDelay 设置等待其它加载者时的轮询间隔。
+// WithRetryDelay 设置等待其它加载者时的轮询间隔，默认 20 毫秒。
+// 小于 1 毫秒的值按默认间隔处理。
 func WithRetryDelay(delay time.Duration) Option {
 	return func(opts *Options) {
+		if delay < time.Millisecond {
+			delay = defaultRetryDelay
+		}
 		opts.RetryDelay = delay
 	}
 }
 
-// WithLoadTimeout 设置 fn 的加载超时时间。
+// WithLoadTimeout 设置 fn 的加载超时时间，默认 2 秒。
+// 小于 1 毫秒的值按默认超时时间处理。
 func WithLoadTimeout(timeout time.Duration) Option {
 	return func(opts *Options) {
+		if timeout < time.Millisecond {
+			timeout = defaultLoadTimeout
+		}
 		opts.LoadTimeout = timeout
 	}
 }
 
-// WithWriteTimeout 设置写入缓存结果的超时时间。
+// WithWriteTimeout 设置写入缓存结果的超时时间，默认 1 秒。
+// 小于 1 毫秒的值按默认超时时间处理。
 func WithWriteTimeout(timeout time.Duration) Option {
 	return func(opts *Options) {
+		if timeout < time.Millisecond {
+			timeout = defaultWriteTimeout
+		}
 		opts.WriteTimeout = timeout
 	}
 }
@@ -211,23 +241,18 @@ func loadGroupKey(client any, key string) string {
 
 // newOptions 应用用户配置并填充默认值。
 func newOptions(opts ...Option) *Options {
-	var loadOpts = &Options{}
+	// 先填默认值，再应用调用方的配置：
+	// 没传的项保持默认值，With* 里对非法值的夹取只影响显式传值的项。
+	var loadOpts = &Options{
+		EmptyExpiration: defaultEmptyExpiration,
+		RetryDelay:      defaultRetryDelay,
+		LoadTimeout:     defaultLoadTimeout,
+		WriteTimeout:    defaultWriteTimeout,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(loadOpts)
 		}
-	}
-	if loadOpts.EmptyExpiration <= 0 {
-		loadOpts.EmptyExpiration = defaultEmptyExpiration
-	}
-	if loadOpts.RetryDelay <= 0 {
-		loadOpts.RetryDelay = defaultRetryDelay
-	}
-	if loadOpts.LoadTimeout <= 0 {
-		loadOpts.LoadTimeout = defaultLoadTimeout
-	}
-	if loadOpts.WriteTimeout <= 0 {
-		loadOpts.WriteTimeout = defaultWriteTimeout
 	}
 
 	// 锁租约必须覆盖“加载 + 写入”两个阶段，否则 fn 成功后写缓存前锁可能已经过期。
@@ -322,7 +347,7 @@ func getCached(ctx context.Context, client redis.UniversalClient, key string, em
 func loadLocked(ctx context.Context, client redis.UniversalClient, key string, emptyKey string, lockKey string, lockValue string, fn func(context.Context) ([]byte, error), opts *Options) (value []byte, err error) {
 	defer func() {
 		// 使用不继承取消信号的 context 释放锁，避免上游 ctx 取消后锁只能等 TTL 过期。
-		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second*2)
+		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 		defer releaseCancel()
 		_ = releaseScript.Run(releaseCtx, client, []string{lockKey}, lockValue).Err()
 	}()

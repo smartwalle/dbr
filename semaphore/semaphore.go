@@ -7,7 +7,7 @@
 // 容量只保存在 Redis 里一份：构造时传入的是初始容量，Redis 里还没有记录容量时写入一次，
 // 之后只有 UpdateLimit 能改，所有实例看到的都是同一个容量。
 // 共用同一个信号量的实例应该配相同的初始容量，先写入的实例决定实际生效的值。
-// 记录的容量拿不到或者不合法时按初始容量兜底。
+// 记录的容量不合法时，申请许可会返回 ErrLimitNotAvailable，需要用 UpdateLimit 修正。
 // 调小容量不会踢掉已经在跑的许可，这些许可跑完之后新的申请才会被放行。
 //
 // 许可带租约，用法上有两点：
@@ -65,7 +65,7 @@ const (
 	defaultLimit = 1
 
 	// defaultLease 是许可的默认租约时长。
-	defaultLease = 30 * time.Second
+	defaultLease = 10 * time.Second
 
 	// defaultRetryDelay 是等待许可时的默认轮询间隔。
 	defaultRetryDelay = 20 * time.Millisecond
@@ -80,46 +80,48 @@ const (
 
 // Options 定义信号量的容量、租约和等待策略。
 type Options struct {
-	// Limit 初始容量，也就是同一时刻最多允许多少个持有者。
+	// Limit 初始容量，也就是同一时刻最多允许多少个持有者，默认 1。
 	// Redis 里还没有记录容量时它会被写入一次，之后只有 UpdateLimit 能改。
 	Limit int
 
-	// Lease 许可的租约时长，按毫秒计算。零值表示使用默认租约（30 秒）。
+	// Lease 许可的租约时长。零值表示使用默认租约（10 秒）。
 	Lease time.Duration
 
-	// RetryDelay 等待许可时的轮询间隔，实际间隔会抖动。零值表示使用默认值（50 毫秒）。
+	// RetryDelay 等待许可时的轮询间隔，实际间隔会抖动。零值表示使用默认值（20 毫秒）。
 	RetryDelay time.Duration
 }
 
 // Option 修改信号量的配置。
 type Option func(*Options)
 
-// WithLimit 设置初始容量，也就是同一时刻最多允许多少个持有者。
-// 小于等于 0 的值不生效，容量必须大于 0。
+// WithLimit 设置初始容量，也就是同一时刻最多允许多少个持有者，默认 1。
+// 小于 1 的值按 1 处理。
 func WithLimit(limit int) Option {
 	return func(opts *Options) {
-		if limit <= 0 {
-			return
+		if limit < 1 {
+			limit = 1
 		}
 		opts.Limit = limit
 	}
 }
 
-// WithLease 设置许可的租约时长，小于等于 0 的值不生效。
+// WithLease 设置许可的租约时长，默认 10 秒。
+// 小于 1 毫秒的值按默认租约处理。
 func WithLease(lease time.Duration) Option {
 	return func(opts *Options) {
-		if lease <= 0 {
-			return
+		if lease < time.Millisecond {
+			lease = defaultLease
 		}
 		opts.Lease = lease
 	}
 }
 
-// WithRetryDelay 设置等待许可时的轮询间隔，小于等于 0 的值不生效。
+// WithRetryDelay 设置等待许可时的轮询间隔，默认 20 毫秒。
+// 小于 1 毫秒的值按默认间隔处理。
 func WithRetryDelay(delay time.Duration) Option {
 	return func(opts *Options) {
-		if delay <= 0 {
-			return
+		if delay < time.Millisecond {
+			delay = defaultRetryDelay
 		}
 		opts.RetryDelay = delay
 	}
@@ -299,7 +301,7 @@ func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
 //
 // 容量只保存在 Redis 里一份，所有实例读到的都是同一个值。
 // Redis 里还没有记录容量时，这里会把初始容量写入一次，返回的就是写入后的值。
-// 记录的容量不合法时按初始容量兜底。
+// 记录的容量不合法时返回错误，需要用 UpdateLimit 修正。
 func (s *Semaphore) Limit(ctx context.Context) (int, error) {
 	value, err := internal.LimitScript.Run(ctx, s.client,
 		[]string{s.limitKey}, s.opts.Limit).Text()
