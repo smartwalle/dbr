@@ -97,7 +97,7 @@ const (
 
 	// defaultRetryDelay 是获取锁失败后的默认重试间隔。
 	// 实际间隔会在它的一半到它之间抖动。
-	defaultRetryDelay = 20 * time.Millisecond
+	defaultRetryDelay = 50 * time.Millisecond
 
 	// defaultKeepAliveMinLease 是启用后台续租要求的最小租约时长。
 	// 租约小于它时调用 KeepAlive 返回 ErrLockLeaseTooShort。
