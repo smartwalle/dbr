@@ -218,6 +218,15 @@ func (l *Locker) Lock(ctx context.Context, key string, opts ...Option) (*Mutex, 
 
 	var mutex *Mutex
 	for {
+		// 先看还能不能继续等：调用方取消了，或者等待预算到点了，
+		// 都不用再发一次注定失败的请求。
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
+			return nil, ErrLockFailed
+		}
+
 		mutex, err = l.tryLock(acquireCtx, lockKey, options)
 		if err == nil {
 			return mutex, nil
