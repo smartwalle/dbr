@@ -7,8 +7,18 @@
 // 容量只保存在 Redis 里一份：构造时传入的是初始容量，Redis 里还没有记录容量时写入一次，
 // 之后只有 UpdateLimit 能改，所有实例看到的都是同一个容量。
 // 共用同一个信号量的实例应该配相同的初始容量，先写入的实例决定实际生效的值。
-// 记录的容量不合法时，申请许可会返回 ErrLimitNotAvailable，需要用 UpdateLimit 修正。
+// 记录的容量被绕过接口改坏时，申请许可会兜底成初始容量并写回 Redis，不会因此失败。
 // 调小容量不会踢掉已经在跑的许可，这些许可跑完之后新的申请才会被放行。
+//
+// 典型用法：
+//
+//	permit, err := sem.Acquire(ctx, 5*time.Second)
+//	if err != nil {
+//		return err
+//	}
+//	defer permit.Release(ctx)
+//
+//	// 占用资源的临界区
 //
 // 许可带租约，用法上有两点：
 //
@@ -31,7 +41,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,8 +50,8 @@ import (
 )
 
 var (
-	// ErrNoPermit 表示当前没有空闲许可。
-	ErrNoPermit = errors.New("semaphore: no permit available")
+	// ErrPermitUnavailable 表示当前拿不到许可，通常是容量已经被占满。
+	ErrPermitUnavailable = errors.New("semaphore: permit unavailable")
 
 	// ErrAcquireTimeout 表示在超时时间内没有等到许可。
 	ErrAcquireTimeout = errors.New("semaphore: acquire timeout")
@@ -54,12 +63,8 @@ var (
 	// ErrInvalidLimit 表示传入的容量不合法，容量必须大于 0。
 	ErrInvalidLimit = errors.New("semaphore: limit must be positive")
 
-	// ErrLimitNotAvailable 表示 Redis 里记录的容量不可用。
-	// 常见原因：容量被绕过接口改成了非法的值。
-	ErrLimitNotAvailable = errors.New("semaphore: limit is not available")
-
 	// ErrLeaseTooShort 表示租约时长太短，不满足后台续租的最小要求。
-	// 后台续租要求 Lease 大于等于 2 秒。
+	// 后台续租要求 Lease 大于等于 5 秒。
 	ErrLeaseTooShort = errors.New("semaphore: lease too short")
 )
 
@@ -79,13 +84,11 @@ const (
 	// defaultAcquireTimeout 是 Acquire 的默认最长等待时间，timeout 小于等于 0 时使用。
 	defaultAcquireTimeout = 5 * time.Second
 
-	// releaseTimeout 是 Release 的最长等待时间。Release 用独立的 context，
-	// 不受调用方 context 取消影响。
-	releaseTimeout = 5 * time.Second
-
 	// defaultKeepAliveMinLease 是启用后台续租要求的最小租约时长。
 	// 租约小于它时调用 KeepAlive 返回 ErrLeaseTooShort。
-	defaultKeepAliveMinLease = 2 * time.Second
+	// 这个下限不是随便定的：续租是一次网络往返，租约必须明显长于一次往返，
+	// 否则续租还在路上许可就已经过期，后台续租反而制造了一种"我以为还持有"的假象。
+	defaultKeepAliveMinLease = 5 * time.Second
 
 	// defaultKeepAliveMinDelay 是后台续租的最小间隔，
 	// 实际间隔取租约时长的三分之一和它的较大值。
@@ -99,6 +102,8 @@ type Options struct {
 	Limit int
 
 	// Lease 许可的租约时长。零值表示使用默认租约（10 秒）。
+	// 租约要明显大于 Redis 的往返时间，否则一次续租还没回来许可就已经过期。
+	// 租约小于 5 秒时不能开启后台续期，调用 KeepAlive 返回 ErrLeaseTooShort。
 	Lease time.Duration
 
 	// RetryDelay 等待许可时的轮询间隔，实际间隔会抖动。零值表示使用默认值（20 毫秒）。
@@ -120,6 +125,7 @@ func WithLimit(limit int) Option {
 }
 
 // WithLease 设置许可的租约时长，默认 10 秒。
+// 租约小于 5 秒时不能开启后台续租。
 // 小于 1 毫秒的值按默认租约处理。
 func WithLease(lease time.Duration) Option {
 	return func(opts *Options) {
@@ -155,37 +161,6 @@ type Semaphore struct {
 	key      string
 	limitKey string
 	opts     *Options
-}
-
-// Permit 是一份已经获取到的许可，只能释放一次。
-// 释放之后再调用 Release 或 Renew 返回 ErrPermitNotHeld。
-type Permit struct {
-	token string
-
-	// mu 保护 cancel：它由调用方和后台续租的协程共同访问。
-	mu     sync.Mutex
-	cancel context.CancelFunc
-}
-
-// setKeepAliveCancel 记录后台续租的取消函数。
-// 重复启动后台续租时先取消上一个，避免两个协程同时续同一份许可。
-func (p *Permit) setKeepAliveCancel(cancel context.CancelFunc) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cancel != nil {
-		p.cancel()
-	}
-	p.cancel = cancel
-}
-
-// stopKeepAlive 停止这份许可的后台续租。
-func (p *Permit) stopKeepAlive() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cancel != nil {
-		p.cancel()
-		p.cancel = nil
-	}
 }
 
 // New 创建一个分布式信号量。
@@ -227,158 +202,66 @@ func (s *Semaphore) Acquire(ctx context.Context, timeout time.Duration) (*Permit
 		timeout = defaultAcquireTimeout
 	}
 
-	// 轮询期间复用同一个 timer 和同一个 token：
-	// token 只在拿到许可时才会写进 Redis，没拿到的那次什么都没写。
-	token := uuid.NewString()
-	timer := time.NewTimer(s.nextWait())
+	// 等待预算同时约束 Redis 调用：超时之后不会再有请求发出去。
+	var acquireCtx, acquireCancel = context.WithTimeout(ctx, timeout)
+	defer acquireCancel()
+
+	// 轮询期间复用同一个 timer。
+	var timer = time.NewTimer(s.opts.RetryDelay)
 	defer timer.Stop()
 
-	deadline := time.Now().Add(timeout)
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		// 先看还能不能继续等：调用方取消了，或者等待预算到点了，
+		// 都不用再发一次注定失败的请求。
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
-
-		permit, err := s.tryAcquire(ctx, token)
-		if err != nil {
-			// 请求在等待过程中被取消时，优先返回 context 的错误，
-			// 调用方据此区分"不等了"和"Redis 出问题了"。
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			return nil, err
-		}
-		if permit != nil {
-			return permit, nil
-		}
-
-		if !time.Now().Before(deadline) {
+		if errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
 			return nil, ErrAcquireTimeout
 		}
 
-		timer.Reset(s.nextWait())
+		permit, err := s.tryAcquire(acquireCtx)
+		if err == nil {
+			// 申请期间调用方取消了：Redis 里可能已经把许可发出来了，
+			// 而调用方已经不要这份许可了。直接丢掉的话，它会一直占着名额
+			// 直到租约到期，先还回去再报错。
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				_ = permit.Release(ctx)
+				return nil, ctxErr
+			}
+			return permit, nil
+		}
+		if !errors.Is(err, ErrPermitUnavailable) {
+			// 调用方取消等待：返回 context 的错误。
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			// 等待时间到了：返回 ErrAcquireTimeout。
+			if errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
+				return nil, ErrAcquireTimeout
+			}
+			// Redis 出错：原样返回给调用方。
+			return nil, err
+		}
+
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
 		case <-timer.C:
+			// 重试间隔带抖动：等待同一份许可的实例不会整齐地同时打 Redis。
+			timer.Reset(nextWait(s.opts.RetryDelay))
+		case <-acquireCtx.Done():
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, ErrAcquireTimeout
 		}
 	}
 }
 
 // TryAcquire 尝试获取一份许可，拿不到立刻返回。
 //
-// 容量不足时返回 ErrNoPermit，不做任何等待。
+// 容量不足时返回 ErrPermitUnavailable，不做任何等待。
 func (s *Semaphore) TryAcquire(ctx context.Context) (*Permit, error) {
-	permit, err := s.tryAcquire(ctx, uuid.NewString())
-	if err != nil {
-		return nil, err
-	}
-	if permit == nil {
-		return nil, ErrNoPermit
-	}
-	return permit, nil
-}
-
-// Release 归还一份许可。
-//
-// 许可已经失效（租约过期，或者已经释放过）时返回 ErrPermitNotHeld，调用方需要重新获取。
-func (s *Semaphore) Release(ctx context.Context, permit *Permit) error {
-	if permit == nil {
-		return ErrPermitNotHeld
-	}
-
-	// 许可要还回去了，先停掉它的后台续租。
-	permit.stopKeepAlive()
-
-	// 用独立的 context：调用方的 context 取消时也要把许可还回去。
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-	defer cancel()
-
-	result, err := internal.ReleaseScript.Run(releaseCtx, s.client,
-		[]string{s.key}, permit.token).Int()
-	if err != nil {
-		return err
-	}
-	if result != 1 {
-		return ErrPermitNotHeld
-	}
-	return nil
-}
-
-// Renew 续租，把许可的到期时间延长一个租约周期。
-//
-// 许可已经失效（租约过期，或者已经释放过）时返回 ErrPermitNotHeld。
-func (s *Semaphore) Renew(ctx context.Context, permit *Permit) error {
-	if permit == nil {
-		return ErrPermitNotHeld
-	}
-
-	result, err := internal.RenewScript.Run(ctx, s.client,
-		[]string{s.key}, permit.token, s.opts.Lease.Milliseconds()).Int()
-	if err != nil {
-		return err
-	}
-	if result != 1 {
-		return ErrPermitNotHeld
-	}
-	return nil
-}
-
-// KeepAlive 为许可启动后台续租，直到 ctx 取消或续租失败。
-//
-// 调用方需要在成功获取许可后显式调用此方法，Acquire/TryAcquire 不会自动启用后台续租。
-// 启动失败会同步返回错误；启动成功后，后台续租失败会直接停止。
-//
-// 租约必须不小于 2 秒，否则返回 ErrLeaseTooShort。
-// 后台续租只延长租约，不负责归还许可：许可用完仍然要调用 Release。
-func (s *Semaphore) KeepAlive(ctx context.Context, permit *Permit) error {
-	if permit == nil {
-		return ErrPermitNotHeld
-	}
-	if s.opts.Lease < defaultKeepAliveMinLease {
-		return ErrLeaseTooShort
-	}
-
-	// 先同步续租一次：续不上就当场返回错误，不启动后台协程。
-	if err := s.Renew(ctx, permit); err != nil {
-		return err
-	}
-
-	keepAliveCtx, keepAliveCancel := context.WithCancel(ctx)
-	permit.setKeepAliveCancel(keepAliveCancel)
-
-	go func() {
-		var ticker = time.NewTicker(s.keepAliveDelay())
-		defer ticker.Stop()
-		defer keepAliveCancel()
-
-		for {
-			select {
-			case <-keepAliveCtx.Done():
-				return
-			case <-ticker.C:
-				if keepAliveCtx.Err() != nil {
-					return
-				}
-				// 续租失败（Redis 出错，或者许可已经不属于当前持有者）就停止续租。
-				// 许可有没有失效，调用方在 Release 或 Renew 的返回值里能看到。
-				if err := s.Renew(keepAliveCtx, permit); err != nil {
-					return
-				}
-			}
-		}
-	}()
-
-	return nil
-}
-
-// keepAliveDelay 返回后台续租的间隔，取租约时长的三分之一和最小间隔的较大值。
-func (s *Semaphore) keepAliveDelay() time.Duration {
-	var delay = s.opts.Lease / 3
-	if delay < defaultKeepAliveMinDelay {
-		return defaultKeepAliveMinDelay
-	}
-	return delay
+	return s.tryAcquire(ctx)
 }
 
 // UpdateLimit 修改信号量的容量。
@@ -400,7 +283,7 @@ func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
 //
 // 容量只保存在 Redis 里一份，所有实例读到的都是同一个值。
 // Redis 里还没有记录容量时，这里会把初始容量写入一次，返回的就是写入后的值。
-// 记录的容量不合法时返回错误，需要用 UpdateLimit 修正。
+// 记录的容量被绕过接口改坏时，兜底成初始容量并写回 Redis。
 func (s *Semaphore) Limit(ctx context.Context) (int, error) {
 	value, err := internal.LimitScript.Run(ctx, s.client,
 		[]string{s.limitKey}, s.opts.Limit).Text()
@@ -425,29 +308,33 @@ func (s *Semaphore) Count(ctx context.Context) (int, error) {
 		[]string{s.key}).Int()
 }
 
-// tryAcquire 用 token 尝试获取一份许可。
+// tryAcquire 尝试获取一份许可。
 //
-// 拿到许可返回 permit，没有名额返回 (nil, nil)。
-func (s *Semaphore) tryAcquire(ctx context.Context, token string) (*Permit, error) {
+// 每次尝试都用新的 token：拿到许可返回 permit，容量已满返回 ErrPermitUnavailable。
+func (s *Semaphore) tryAcquire(ctx context.Context) (*Permit, error) {
+	var token = uuid.NewString()
+
 	result, err := internal.AcquireScript.Run(ctx, s.client,
 		[]string{s.key, s.limitKey},
 		s.opts.Limit, s.opts.Lease.Milliseconds(), token).Int()
 	if err != nil {
 		return nil, err
 	}
-	if result == -1 {
-		return nil, ErrLimitNotAvailable
-	}
 	if result != 1 {
-		return nil, nil
+		return nil, ErrPermitUnavailable
 	}
-	return &Permit{token: token}, nil
+	return &Permit{
+		client: s.client,
+		key:    s.key,
+		lease:  s.opts.Lease,
+		token:  token,
+		held:   true,
+	}, nil
 }
 
 // nextWait 返回下一次尝试之前的等待时长，在轮询间隔的一半到间隔本身之间抖动。
-func (s *Semaphore) nextWait() time.Duration {
-	delay := s.opts.RetryDelay
-	half := delay / 2
+func nextWait(delay time.Duration) time.Duration {
+	var half = delay / 2
 	if half <= 0 {
 		return delay
 	}

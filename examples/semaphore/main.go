@@ -65,18 +65,22 @@ func main() {
 				}
 			}
 
+			// 许可用完一定要还回去，defer 保证中途退出也能归还。
+			defer func() {
+				if err := permit.Release(ctx); err != nil && !errors.Is(err, semaphore.ErrPermitNotHeld) {
+					log.Printf("task %d: release error: %v", id, err)
+				}
+			}()
+
 			log.Printf("task %d: 开始执行（当前并发 %d）", id, current)
 
 			// 任务执行时间可能超过租约，这里演示一下续租。
 			time.Sleep(2 * time.Second)
-			if err = sem.Renew(ctx, permit); err != nil {
+			if err = permit.Renew(ctx); err != nil {
 				log.Printf("task %d: renew error: %v", id, err)
 			}
 
 			running.Add(-1)
-			if err = sem.Release(ctx, permit); err != nil {
-				log.Printf("task %d: release error: %v", id, err)
-			}
 			log.Printf("task %d: 执行完成", id)
 		}(i)
 	}

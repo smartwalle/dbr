@@ -229,6 +229,13 @@ func (l *Locker) Lock(ctx context.Context, key string, opts ...Option) (*Mutex, 
 
 		mutex, err = l.tryLock(acquireCtx, lockKey, options)
 		if err == nil {
+			// 申请期间调用方取消了：Redis 里可能已经把锁发出来了，
+			// 而调用方已经不要这把锁了。直接丢掉的话，它会一直占着锁
+			// 直到租约到期，先还回去再报错。
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				_ = mutex.Unlock(ctx)
+				return nil, ctxErr
+			}
 			return mutex, nil
 		}
 		if !errors.Is(err, ErrLockFailed) {

@@ -8,5 +8,11 @@ local limitKey = KEYS[1]
 -- 这样所有实例读到的都是同一个容量。
 redis.call('SETNX', limitKey, ARGV[1])
 
--- 记录的值不合法时原样返回，由调用方报错。
-return redis.call('GET', limitKey)
+local limit = redis.call('GET', limitKey)
+if not limit or tonumber(limit) <= 0 then
+	-- 记录的容量被改坏了：兜底成初始容量并写回 Redis，
+	-- 和申请许可时的处理保持一致，各个实例看到的还是同一个容量。
+	redis.call('SET', limitKey, ARGV[1])
+	return ARGV[1]
+end
+return limit
