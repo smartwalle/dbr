@@ -23,10 +23,10 @@ var loadGroup singleflight.Group
 const (
 	// defaultEmptyExpiration 是空结果负面缓存的默认过期时间。
 	// 数据源确认不存在时写入的 emptyKey 按它过期，避免不存在的 key 反复回源。
-	defaultEmptyExpiration = 5 * time.Minute
+	defaultEmptyExpiration = 10 * time.Minute
 
 	// defaultRetryDelay 是没有拿到分布式锁时的默认轮询间隔。
-	defaultRetryDelay = 20 * time.Millisecond
+	defaultRetryDelay = 50 * time.Millisecond
 
 	// defaultLoadTimeout 是 fn 从数据源加载数据的默认超时时间。
 	defaultLoadTimeout = 2 * time.Second
@@ -36,7 +36,7 @@ const (
 
 	// releaseTimeout 是释放分布式锁的最长等待时间。
 	// 释放锁用独立的 context，不受调用方 context 取消影响。
-	releaseTimeout = 2 * time.Second
+	releaseTimeout = 5 * time.Second
 )
 
 // Options 定义 Load 的缓存、等待和超时策略。
@@ -54,7 +54,7 @@ type Options struct {
 	// 默认 5 分钟。
 	EmptyExpiration time.Duration
 
-	// RetryDelay 获取锁失败后的重试间隔。默认 20 毫秒。
+	// RetryDelay 获取锁失败后的重试间隔。
 	RetryDelay time.Duration
 
 	// LoadTimeout fn 从数据源加载数据的超时时间。默认 2 秒。
