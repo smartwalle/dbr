@@ -81,7 +81,7 @@ const (
 
 	// releaseTimeout 是 Release 的最长等待时间。Release 用独立的 context，
 	// 不受调用方 context 取消影响。
-	releaseTimeout = 2 * time.Second
+	releaseTimeout = 5 * time.Second
 
 	// defaultKeepAliveMinLease 是启用后台续租要求的最小租约时长。
 	// 租约小于它时调用 KeepAlive 返回 ErrLeaseTooShort。
