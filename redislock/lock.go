@@ -1,14 +1,70 @@
+// Package redislock 提供基于 Redis 的分布式锁。
+//
+// 锁把只允许一个实例同时执行的临界区串行化：抢不到锁的实例要么等待，要么直接失败，
+// 业务代码里不再需要自己判断"这一步是不是我做的"。
+//
+// 典型用法：
+//
+//	mutex, err := locker.Lock(ctx, "project:teacher:13800138000")
+//	if err != nil {
+//		return err
+//	}
+//	defer mutex.Unlock(ctx)
+//
+//	// 临界区
+//
+// 锁的特性：
+//
+//  1. 锁是租约：获取后最多持有 Lease 时长（默认 10 秒），到期后锁自动释放，
+//     持有者崩溃不会永久占锁。业务执行时间超过租约而没有续期时，锁会失效，
+//     别的实例会进临界区，长任务必须续期。
+//     后台续期要求租约不小于 5 秒：续期是一次网络往返，租约太短的话，
+//     续期还在路上锁就已经过期了。
+//  2. 锁只保证互斥，不是事务：它不能替代数据库的事务和锁序治理。
+//  3. 锁不是强一致的：Redis 的主从复制是异步的，主节点故障切换时可能丢锁，
+//     关键业务仍然要靠幂等和唯一性约束兜底。
+//  4. 锁不可重入：同一把锁不能重复获取，重复获取会一直等到超时。
+//  5. 拿不到就是拿不到：Redis 不可用时加锁直接失败，不会返回一把"假锁"。
+//
+// 长任务的做法：
+//
+//	mutex, err := locker.Lock(ctx, key, redislock.WithLease(30*time.Second))
+//	if err != nil {
+//		return err
+//	}
+//	defer mutex.Unlock(ctx)
+//
+//	// 后台续期，锁到期前会自动延长。
+//	if err = mutex.KeepAlive(ctx); err != nil {
+//		return err
+//	}
+//
+//	// 关键步骤之间用 Renew 做心跳：Renew 报错说明锁已经不属于自己了，必须放弃临界区。
+//	if err = mutex.Renew(ctx); err != nil {
+//		return err
+//	}
+//
+// 部署注意事项：
+//
+//   - 锁的 key 不能被 Redis 的内存淘汰策略淘汰：带 TTL 的 key 会被 volatile-* 和 allkeys-*
+//     策略淘汰，锁被淘汰就等于凭空消失，互斥失效。存锁的实例要用 noeviction。
+//   - 租约要明显大于 Redis 的往返时间，否则一次续期还没回来，锁就已经过期了。
+//     Redis 跨机房时往返通常在几十毫秒以上，同机房也可能到几毫秒到几十毫秒。
+//   - 加锁的响应丢失时，Redis 里可能留下一把没人持有的锁，它会占用锁直到租约到期。
+//   - 本包依赖 EVAL / EVALSHA 命令，实例上禁用这两个命令时本包无法工作。
 package redislock
 
 import (
 	"context"
 	"errors"
-	"sync"
+	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
-
 	"github.com/redis/go-redis/v9"
+
+	"github.com/smartwalle/dbr/redislock/internal"
 )
 
 var (
@@ -17,82 +73,81 @@ var (
 	ErrLockFailed = errors.New("redislock: failed to acquire lock")
 
 	// ErrLockNotHeld 表示当前没有持有锁，无法释放或续约。
-	// 常见原因：锁已经过期，或者已经释放过。
+	// 常见原因：锁的租约已经过期，或者已经释放过。
 	ErrLockNotHeld = errors.New("redislock: lock not held")
 
-	// ErrLockAlreadyHeld 表示当前已经持有锁，不能重复获取。
-	ErrLockAlreadyHeld = errors.New("redislock: lock already held")
+	// ErrLockLeaseTooShort 表示锁的租约时长太短，不满足后台续期的最小要求。
+	// 后台续期要求租约时长大于等于 5 秒。
+	ErrLockLeaseTooShort = errors.New("redislock: lock lease too short")
 
-	// ErrLockDurationTooShort 表示锁的持续时间太短，不满足自动续约的最小要求。
-	// 自动续约要求 Duration 大于等于 2 秒。
-	ErrLockDurationTooShort = errors.New("redislock: lock duration too short")
+	// ErrInvalidKey 表示传入的锁名字不合法。
+	// 常见原因：锁名字为空，或者只有空白字符。
+	ErrInvalidKey = errors.New("redislock: invalid key")
 )
 
 const (
-	// defaultDuration 是锁的默认最长持续时间。
-	// 默认配置下满足自动续期的时长要求，可以直接调用 KeepAlive。
-	defaultDuration = 2 * time.Second
+	// defaultLease 是锁的默认租约时长。
+	// 默认值满足后台续期的时长要求，可以直接调用 KeepAlive。
+	// 租约要明显大于 Redis 的往返时间，否则一次续期还没回来锁就已经过期了。
+	defaultLease = 10 * time.Second
 
 	// defaultTimeout 是获取锁的默认最长等待时间。
 	// 超过这个时间还没有拿到锁就返回 ErrLockFailed。
 	defaultTimeout = 5 * time.Second
 
 	// defaultRetryDelay 是获取锁失败后的默认重试间隔。
+	// 实际间隔会在它的一半到它之间抖动。
 	defaultRetryDelay = 20 * time.Millisecond
 
-	// defaultKeepAliveDuration 是锁的默认时长，同时也是启用自动续期的下限：
-	// 锁时长小于它时调用 KeepAlive 返回 ErrLockDurationTooShort。
-	defaultKeepAliveDuration = 2 * time.Second
+	// defaultKeepAliveMinLease 是启用后台续租要求的最小租约时长。
+	// 租约小于它时调用 KeepAlive 返回 ErrLockLeaseTooShort。
+	// 这个下限不是随便定的：续期是一次网络往返，租约必须明显长于一次往返，
+	// 否则续期还在路上锁就已经过期，后台续租反而制造了一种"我以为还持有"的假象。
+	defaultKeepAliveMinLease = 5 * time.Second
 
-	// defaultKeepAliveDelay 是自动续期的间隔下限，
-	// 实际间隔取锁时长的三分之一和它的较大值。
-	defaultKeepAliveDelay = defaultKeepAliveDuration / 3
-
-	// releaseTimeout 是释放锁的最长等待时间。
-	// 释放锁用独立的 context，不受调用方 context 取消影响。
-	releaseTimeout = 2 * time.Second
+	// defaultKeepAliveMinDelay 是后台续租的最小间隔，
+	// 实际间隔取租约时长的三分之一和它的较大值。
+	defaultKeepAliveMinDelay = defaultKeepAliveMinLease / 3
 )
 
-// Lock 分布式锁
-type Lock struct {
-	client          redis.UniversalClient
-	key             string
-	mu              sync.Mutex
-	token           string
-	locked          bool
-	keepAliveCancel context.CancelFunc
-	options         *Options
-}
-
-// Options 分布式锁选项
+// Options 定义一次加锁的租约时长和等待策略。
 type Options struct {
-	// Duration 锁的最大持续时间，默认 2 秒。如果小于 2 秒，锁不会启用自动续期。
-	Duration time.Duration
+	// Lease 锁的租约时长，也就是获取后最多能持有的时间，默认 10 秒。
+	// 租约到期锁会自动释放，持有者崩溃时不会永久占锁。
+	// 租约要明显大于 Redis 的往返时间，否则一次续期还没回来锁就已经过期了。
+	// 租约小于 5 秒时不能开启后台续期，调用 KeepAlive 返回 ErrLockLeaseTooShort。
+	Lease time.Duration
 
-	// Timeout 获取锁超时时间，默认 5 秒。
-	// 超过此时间后不再重试并返回错误，小于等于 0 则表示不会进行等待。
+	// Timeout 获取锁的最长等待时间，默认 5 秒。
+	// 超过这个时间还没有拿到锁就返回 ErrLockFailed，
+	// 小于等于 0 表示只尝试一次，不等待。
+	// TryLock 不等待，这个选项对它没有意义。
 	Timeout time.Duration
 
-	// RetryDelay 重试间隔，默认 20 毫秒。
+	// RetryDelay 获取锁失败后的重试间隔，默认 20 毫秒。
+	// 实际间隔会在它的一半到它之间抖动，
+	// 避免等待同一把锁的实例整齐地同时打 Redis。
 	RetryDelay time.Duration
 }
 
-// Option 分布式锁选项函数
+// Option 修改一次加锁的配置。
 type Option func(*Options)
 
-// WithDuration 设置锁最大持续时间，默认 2 秒。
-// 自动续期要求 duration 大于等于 2 秒；小于 1 毫秒的值按默认时长处理。
-func WithDuration(duration time.Duration) Option {
+// WithLease 设置锁的租约时长，默认 10 秒。
+// 小于 1 毫秒的值按默认租约处理。
+// 租约小于 5 秒时不能开启后台续期。
+func WithLease(lease time.Duration) Option {
 	return func(opts *Options) {
-		if duration < time.Millisecond {
-			duration = defaultDuration
+		if lease < time.Millisecond {
+			lease = defaultLease
 		}
-		opts.Duration = duration
+		opts.Lease = lease
 	}
 }
 
-// WithRetryDelay 设置重试间隔，默认 20 毫秒。
+// WithRetryDelay 设置获取锁失败后的重试间隔，默认 20 毫秒。
 // 小于 1 毫秒的值按默认间隔处理。
+// 实际间隔会在它的一半到它之间抖动。
 func WithRetryDelay(delay time.Duration) Option {
 	return func(opts *Options) {
 		if delay < time.Millisecond {
@@ -102,289 +157,163 @@ func WithRetryDelay(delay time.Duration) Option {
 	}
 }
 
-// WithTimeout 设置获取锁超时时间，即 Lock 方法的最大等待时间，如果小于等于0，获取锁没有成功也不会进行等待
+// WithTimeout 设置获取锁的最长等待时间，也就是 Lock 方法的最大等待时间。
+// 小于等于 0 时获取锁只尝试一次，不会等待。
+// TryLock 不等待，这个选项对它没有意义。
 func WithTimeout(timeout time.Duration) Option {
 	return func(opts *Options) {
 		opts.Timeout = timeout
 	}
 }
 
-// defaultOptions 默认选项
+// defaultOptions 返回默认选项。
 func defaultOptions() *Options {
 	return &Options{
-		Duration:   defaultDuration,
+		Lease:      defaultLease,
 		Timeout:    defaultTimeout,
 		RetryDelay: defaultRetryDelay,
 	}
 }
 
-// New 创建分布式锁
-func New(client redis.UniversalClient, key string, opts ...Option) *Lock {
+// Locker 是分布式锁的入口，负责发起加锁。
+//
+// 一个 Locker 可以管理多个锁，每个锁用各自的锁名字获取。
+// Locker 自身不持有任何状态，可以并发使用。
+type Locker struct {
+	client redis.UniversalClient
+}
+
+// New 创建分布式锁。
+//
+// 锁的配置属于每一次加锁，调用 Lock 和 TryLock 时按需传入。
+func New(client redis.UniversalClient) *Locker {
+	return &Locker{
+		client: client,
+	}
+}
+
+// Lock 获取锁，最多等待 Timeout。
+//
+// 等待期间轮询重试。抢到锁返回锁的持有者，调用方必须调用 Unlock 释放。
+//
+// 等不到锁返回 ErrLockFailed，调用方 context 取消或超时返回 context 的错误，
+// Redis 出错返回 Redis 的错误。
+func (l *Locker) Lock(ctx context.Context, key string, opts ...Option) (*Mutex, error) {
+	var lockKey, err = newLockKey(key)
+	if err != nil {
+		return nil, err
+	}
+	var options = mergeOptions(opts...)
+
+	// 没有设置"获取锁超时时间"，则只尝试一次。
+	if options.Timeout <= 0 {
+		return l.tryLock(ctx, lockKey, options)
+	}
+
+	var acquireCtx, acquireCancel = context.WithTimeout(ctx, options.Timeout)
+	defer acquireCancel()
+
+	var timer = time.NewTimer(options.RetryDelay)
+	defer timer.Stop()
+
+	var mutex *Mutex
+	for {
+		mutex, err = l.tryLock(acquireCtx, lockKey, options)
+		if err == nil {
+			return mutex, nil
+		}
+		if !errors.Is(err, ErrLockFailed) {
+			// 调用方取消等待：返回 context 的错误。
+			// 这里必须用独立的变量：直接写进 err 会把下面的 Redis 错误覆盖掉，
+			// Redis 故障时就会返回"没拿到锁，也没出错误"，调用方拿到一把空锁。
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			// 等待时间到了：返回 ErrLockFailed。
+			if errors.Is(acquireCtx.Err(), context.DeadlineExceeded) {
+				return nil, ErrLockFailed
+			}
+			// Redis 出错：原样返回给调用方。
+			return nil, err
+		}
+
+		select {
+		case <-timer.C:
+			// 重试间隔带抖动：等待同一把锁的实例不会整齐地同时打 Redis。
+			timer.Reset(nextWait(options.RetryDelay))
+		case <-acquireCtx.Done():
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, ErrLockFailed
+		}
+	}
+}
+
+// TryLock 尝试获取锁，拿不到立刻返回，不做任何等待。
+//
+// 锁已被别人持有时返回 ErrLockFailed。
+// Timeout 对它没有意义：TryLock 永远只尝试一次。
+func (l *Locker) TryLock(ctx context.Context, key string, opts ...Option) (*Mutex, error) {
+	var lockKey, err = newLockKey(key)
+	if err != nil {
+		return nil, err
+	}
+
+	return l.tryLock(ctx, lockKey, mergeOptions(opts...))
+}
+
+// tryLock 用 token 尝试获取锁。
+//
+// 拿到锁返回锁的持有者，锁已被别人持有返回 ErrLockFailed。
+func (l *Locker) tryLock(ctx context.Context, lockKey string, options *Options) (*Mutex, error) {
+	var token = uuid.NewString()
+
+	acquired, err := internal.AcquireScript.Run(ctx, l.client,
+		[]string{lockKey}, token, options.Lease.Milliseconds()).Int()
+	if err != nil {
+		return nil, err
+	}
+	if acquired != 1 {
+		return nil, ErrLockFailed
+	}
+
+	return &Mutex{
+		client: l.client,
+		key:    lockKey,
+		token:  token,
+		lease:  options.Lease,
+		locked: true,
+	}, nil
+}
+
+// nextWait 返回下一次尝试之前的等待时长，在轮询间隔的一半到间隔本身之间抖动。
+func nextWait(delay time.Duration) time.Duration {
+	var half = delay / 2
+	if half <= 0 {
+		return delay
+	}
+	return half + time.Duration(rand.Int64N(int64(half)))
+}
+
+// mergeOptions 合并选项：在默认值的基础上应用调用时传入的选项。
+func mergeOptions(opts ...Option) *Options {
 	var options = defaultOptions()
 	for _, opt := range opts {
 		if opt != nil {
 			opt(options)
 		}
 	}
-
-	return &Lock{
-		client:  client,
-		key:     key,
-		options: options,
-	}
+	return options
 }
 
-// Lock 获取锁，直到成功或上下文取消
-func (m *Lock) Lock(ctx context.Context) (err error) {
-	// 没有设置“获取锁超时时间”，则只尝试一次
-	if m.options.Timeout <= 0 {
-		return m.TryLock(ctx)
-	}
-
-	var acquireCtx, acquireCancel = context.WithTimeout(ctx, m.options.Timeout)
-	defer acquireCancel()
-
-	var timer *time.Timer
-
-	for {
-		select {
-		case <-acquireCtx.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return ErrLockFailed
-		default:
-			if err = m.TryLock(acquireCtx); err == nil {
-				return nil
-			}
-			if !errors.Is(err, ErrLockFailed) {
-				return err
-			}
-
-			if timer == nil {
-				timer = time.NewTimer(m.options.RetryDelay)
-			} else {
-				timer.Reset(m.options.RetryDelay)
-			}
-
-			select {
-			case <-timer.C:
-				continue
-			case <-acquireCtx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				return ErrLockFailed
-			}
-		}
-	}
-}
-
-// TryLock 尝试获取锁，会立即返回结果
-func (m *Lock) TryLock(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.locked {
-		return ErrLockAlreadyHeld
-	}
-
-	var token = uuid.New().String()
-	acquired, err := acquireLock(ctx, m.client, m.key, token, m.options.Duration)
-	if err != nil {
-		return err
-	}
-	if !acquired {
-		return ErrLockFailed
-	}
-	m.token = token
-	m.locked = true
-	return nil
-}
-
-// Unlock 释放锁
-func (m *Lock) Unlock(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if !m.locked {
-		return ErrLockNotHeld
-	}
-
-	m.stopKeepAlive()
-	success, err := releaseLock(ctx, m.client, m.key, m.token)
-	if err != nil {
-		return err
-	}
-	m.token = ""
-	m.locked = false
-
-	if !success {
-		return ErrLockNotHeld
-	}
-	return nil
-}
-
-func (m *Lock) currentToken() (string, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if !m.locked {
-		return "", false
-	}
-	return m.token, true
-}
-
-func (m *Lock) clearToken(token string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.token == token {
-		m.stopKeepAlive()
-		m.token = ""
-		m.locked = false
-	}
-}
-
-// KeepAlive 定期续约锁，直到 ctx 取消或续约失败。
+// newLockKey 校验锁名字，返回这把锁在 Redis 里的 key。
 //
-// 调用方需要在成功获取锁后显式调用此方法，Lock/TryLock 不会自动启用后台续约。
-// 启动失败会同步返回错误；启动成功后，后台续约失败会直接停止。
-func (m *Lock) KeepAlive(ctx context.Context) error {
-	if m.options.Duration < defaultKeepAliveDuration {
-		return ErrLockDurationTooShort
+// 锁名字为空或者只有空白字符时返回 ErrInvalidKey。
+func newLockKey(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", ErrInvalidKey
 	}
-
-	var delay = m.keepAliveDelay()
-
-	token, ok := m.currentToken()
-	if !ok {
-		return ErrLockNotHeld
-	}
-
-	success, err := extendLock(ctx, m.client, m.key, token, m.options.Duration)
-	if err != nil {
-		return err
-	}
-	if !success {
-		m.clearToken(token)
-		return ErrLockNotHeld
-	}
-
-	keepAliveCtx, keepAliveCancel := context.WithCancel(ctx)
-	m.mu.Lock()
-	if !m.locked || m.token != token {
-		m.mu.Unlock()
-		keepAliveCancel()
-		return ErrLockNotHeld
-	}
-	m.stopKeepAlive()
-	m.keepAliveCancel = keepAliveCancel
-	m.mu.Unlock()
-
-	go func() {
-		var ticker = time.NewTicker(delay)
-		defer ticker.Stop()
-		defer keepAliveCancel()
-
-		for {
-			select {
-			case <-keepAliveCtx.Done():
-				return
-			case <-ticker.C:
-				if keepAliveCtx.Err() != nil {
-					return
-				}
-
-				nSuccess, nErr := extendLock(keepAliveCtx, m.client, m.key, token, m.options.Duration)
-				if nErr != nil {
-					return
-				}
-				if !nSuccess {
-					m.clearToken(token)
-					return
-				}
-			}
-		}
-	}()
-
-	return nil
-}
-
-func (m *Lock) keepAliveDelay() time.Duration {
-	var delay = m.options.Duration / 3
-	if delay < defaultKeepAliveDelay {
-		return defaultKeepAliveDelay
-	}
-	return delay
-}
-
-func (m *Lock) stopKeepAlive() {
-	if m.keepAliveCancel != nil {
-		m.keepAliveCancel()
-		m.keepAliveCancel = nil
-	}
-}
-
-// Lua scripts
-var (
-	acquireScript = redis.NewScript(`
-		if redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2], "NX") then
-			return 1
-		else
-			return 0
-		end
-	`)
-
-	releaseScript = redis.NewScript(`
-		if redis.call("GET", KEYS[1]) == ARGV[1] then
-			return redis.call("DEL", KEYS[1])
-		else
-			return 0
-		end
-	`)
-
-	extendScript = redis.NewScript(`
-		if redis.call("GET", KEYS[1]) == ARGV[1] then
-			return redis.call("PEXPIRE", KEYS[1], ARGV[2])
-		else
-			return 0
-		end
-	`)
-)
-
-// acquireLock 获取锁
-func acquireLock(ctx context.Context, client redis.UniversalClient, key, token string, duration time.Duration) (bool, error) {
-	result, err := acquireScript.Run(ctx, client, []string{key}, token, duration.Milliseconds()).Int()
-	if err != nil {
-		return false, err
-	}
-	return result == 1, nil
-}
-
-// releaseLock 释放锁
-func releaseLock(ctx context.Context, client redis.UniversalClient, key, token string) (bool, error) {
-	releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-	defer releaseCancel()
-
-	result, err := releaseScript.Run(releaseCtx, client, []string{key}, token).Int()
-	if err != nil {
-		return false, err
-	}
-	return result == 1, nil
-}
-
-// extendLock 续约锁
-func extendLock(ctx context.Context, client redis.UniversalClient, key, token string, duration time.Duration) (bool, error) {
-	result, err := extendScript.Run(ctx, client, []string{key}, token, duration.Milliseconds()).Int()
-	if err != nil {
-		return false, err
-	}
-	return result == 1, nil
+	return internal.LockKey(name), nil
 }
