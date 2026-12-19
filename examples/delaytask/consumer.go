@@ -36,7 +36,7 @@ func main() {
 		"delaytask-demo",
 		delaytask.WithMaxInFlight(4),
 		delaytask.WithPollInterval(200*time.Millisecond),
-		delaytask.WithLeaseDuration(time.Minute),
+		delaytask.WithLease(time.Minute),
 	)
 
 	scheduler.OnError(func(ctx context.Context, err error) {

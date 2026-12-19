@@ -105,7 +105,7 @@ type messageOptions struct {
 	lease time.Duration
 }
 
-// WithMessageLease 设置这条消息的租约时长，默认使用 WithLeaseDuration 的值。
+// WithMessageLease 设置这条消息的租约时长，默认使用 WithLease 的值。
 //
 // 租约决定消息被领取后多久会被自动回收、重新投递：
 // 处理者异常退出时，消息要等租约到期才会被其它实例接管，
@@ -119,10 +119,10 @@ type messageOptions struct {
 // 消息会被重复投递。调度时租约过小会返回 ErrLeaseTooShort。
 //
 // 传值不大于 0 时视为不设置。
-func WithMessageLease(duration time.Duration) MessageOption {
+func WithMessageLease(lease time.Duration) MessageOption {
 	return func(options *messageOptions) {
-		if duration > 0 {
-			options.lease = duration
+		if lease > 0 {
+			options.lease = lease
 		}
 	}
 }
@@ -131,7 +131,7 @@ func WithMessageLease(duration time.Duration) MessageOption {
 //
 //	scheduler := delaytask.New(client, "order",
 //		delaytask.WithMaxInFlight(16),
-//		delaytask.WithLeaseDuration(time.Minute),
+//		delaytask.WithLease(time.Minute),
 //	)
 type Option func(scheduler *Scheduler)
 
@@ -174,7 +174,7 @@ func WithReclaimBatchSize(size int) Option {
 	}
 }
 
-// WithLeaseDuration 设置消息领取后的租约时长，默认 30s。
+// WithLease 设置消息领取后的租约时长，默认 30s。
 // 租约到期后消息会被自动回收并重新投递，因此它必须大于业务处理的最长耗时，
 // 否则可能出现同一消息被并发处理。
 //
@@ -185,10 +185,10 @@ func WithReclaimBatchSize(size int) Option {
 //
 // 处理时间超过租约时本包会自动续期，但续期要经过一次 Redis 往返，
 // 租约仍应留出足够余量以容忍网络抖动。
-func WithLeaseDuration(duration time.Duration) Option {
+func WithLease(lease time.Duration) Option {
 	return func(scheduler *Scheduler) {
-		if duration > 0 {
-			scheduler.leaseDuration = duration
+		if lease > 0 {
+			scheduler.lease = lease
 		}
 	}
 }
@@ -327,7 +327,7 @@ type Scheduler struct {
 	reclaimBatchSize int
 	maxBodySize      int
 	pollInterval     time.Duration
-	leaseDuration    time.Duration
+	lease            time.Duration
 	maxRetries       int
 	retryBackoff     time.Duration
 	maxRetryBackoff  time.Duration
@@ -368,7 +368,7 @@ func New(client redis.UniversalClient, queue string, opts ...Option) *Scheduler 
 		reclaimBatchSize: defaultReclaimBatchSize,
 		maxBodySize:      defaultMaxBodySize,
 		pollInterval:     500 * time.Millisecond,
-		leaseDuration:    30 * time.Second,
+		lease:            30 * time.Second,
 		maxRetries:       3,
 		retryBackoff:     5 * time.Second,
 		maxRetryBackoff:  5 * time.Minute,
@@ -401,8 +401,8 @@ func (scheduler *Scheduler) normalize() {
 	if scheduler.pollInterval <= 0 {
 		scheduler.pollInterval = time.Second
 	}
-	if scheduler.leaseDuration <= 0 {
-		scheduler.leaseDuration = 30 * time.Second
+	if scheduler.lease <= 0 {
+		scheduler.lease = 30 * time.Second
 	}
 	if scheduler.retryBackoff <= 0 {
 		scheduler.retryBackoff = time.Second
@@ -474,7 +474,7 @@ func (scheduler *Scheduler) Schedule(ctx context.Context, id string, body string
 		delay = 0
 	}
 
-	options := messageOptions{lease: scheduler.leaseDuration}
+	options := messageOptions{lease: scheduler.lease}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&options)
@@ -630,7 +630,7 @@ func (scheduler *Scheduler) Start(ctx context.Context) error {
 	if scheduler.queue == "" {
 		return ErrInvalidQueue
 	}
-	if scheduler.leaseDuration < minLeaseDuration {
+	if scheduler.lease < minLeaseDuration {
 		return ErrLeaseTooShort
 	}
 

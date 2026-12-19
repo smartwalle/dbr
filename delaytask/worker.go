@@ -221,7 +221,7 @@ func (scheduler *Scheduler) acquire(ctx context.Context, limit int) (acquireResu
 	// 令牌记录在每条消息自己的 key 上，因此不同消息用同一个令牌不会互相影响；
 	// 令牌只需要保证"每次领取之间不同"即可。
 	token := randomToken()
-	args := []any{limit, scheduler.leaseDuration.Milliseconds(), token, scheduler.msgKeyPrefix}
+	args := []any{limit, scheduler.lease.Milliseconds(), token, scheduler.msgKeyPrefix}
 
 	cmdCtx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
@@ -310,10 +310,7 @@ func (scheduler *Scheduler) backoff(attempts int) time.Duration {
 		delay = scheduler.maxRetryBackoff
 	}
 
-	delay = time.Duration(float64(delay) * (1 + (rand.Float64()*2-1)*backoffJitterRatio))
-	if delay > scheduler.maxRetryBackoff {
-		delay = scheduler.maxRetryBackoff
-	}
+	delay = min(time.Duration(float64(delay)*(1+(rand.Float64()*2-1)*backoffJitterRatio)), scheduler.maxRetryBackoff)
 	return delay
 }
 
@@ -342,18 +339,12 @@ func (scheduler *Scheduler) runReaper(ctx context.Context) {
 // 与队列默认租约中较小者的一半：
 // 周期太长会让过期消息白白等在 inflight 里，周期太短又给 Redis 增加无谓的扫描压力。
 func (scheduler *Scheduler) reclaimInterval() time.Duration {
-	lease := scheduler.minInFlightLease()
-	if lease <= 0 || scheduler.leaseDuration < lease {
-		lease = scheduler.leaseDuration
+	shortest := scheduler.minInFlightLease()
+	if shortest <= 0 || scheduler.lease < shortest {
+		shortest = scheduler.lease
 	}
 
-	interval := lease / 2
-	if interval > time.Second {
-		interval = time.Second
-	}
-	if interval < 100*time.Millisecond {
-		interval = 100 * time.Millisecond
-	}
+	interval := max(min(shortest/2, time.Second), 100*time.Millisecond)
 	return interval
 }
 
@@ -392,11 +383,11 @@ func (scheduler *Scheduler) runRenewer(ctx context.Context) {
 // 取在途消息里最短租约的三分之一，保证最短的那条也能在到期前被续上；
 // 没有在途消息时用队列的默认租约。
 func (scheduler *Scheduler) renewInterval() time.Duration {
-	lease := scheduler.minInFlightLease()
-	if lease <= 0 {
-		lease = scheduler.leaseDuration
+	shortest := scheduler.minInFlightLease()
+	if shortest <= 0 {
+		shortest = scheduler.lease
 	}
-	return max(lease/3, minRenewInterval)
+	return max(shortest/3, minRenewInterval)
 }
 
 // wakeRenewer 通知续期协程重新计算续期间隔。
@@ -424,7 +415,7 @@ func (scheduler *Scheduler) renewLeases(ctx context.Context) {
 		end := min(start+chunkSize, len(messages))
 
 		args := make([]any, 0, (end-start)*2+2)
-		args = append(args, scheduler.leaseDuration.Milliseconds(), scheduler.msgKeyPrefix)
+		args = append(args, scheduler.lease.Milliseconds(), scheduler.msgKeyPrefix)
 		for _, m := range messages[start:end] {
 			args = append(args, m.id, m.token)
 		}
