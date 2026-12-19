@@ -3,6 +3,7 @@ package delaytask
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"time"
 
@@ -13,10 +14,24 @@ import (
 // minPollInterval 是两次轮询之间的最小间隔。
 const minPollInterval = 10 * time.Millisecond
 
-// inFlightMessage 是一个正在处理中的消息及其投递令牌。
+// backoffJitterRatio 是重试退避的随机抖动比例。
+//
+// 抖动范围是 [1-20%, 1+20%]：
+// 一批消息同时失败、又同时重试，会形成周期性的流量尖峰，
+// 加一点随机能把尖峰摊平，对 Redis 更友好。
+const backoffJitterRatio = 0.2
+
+// minRenewInterval 是续期的最小间隔。
+//
+// 续期要经过一次 Redis 往返，间隔太密没有意义；
+// 但租约比这个间隔还短的话，消息会在被续上之前就过期。
+const minRenewInterval = 200 * time.Millisecond
+
+// inFlightMessage 是一个正在处理中的消息及其投递令牌、租约。
 type inFlightMessage struct {
 	id    string
 	token string
+	lease time.Duration
 }
 
 // acquireResult 是一次领取的结果。
@@ -72,9 +87,7 @@ func (scheduler *Scheduler) consume(ctx context.Context, handlerCtx context.Cont
 			return
 		}
 
-		limit := min(count, scheduler.batchSize)
-
-		result, err := scheduler.acquire(ctx, limit)
+		result, err := scheduler.acquire(ctx, count)
 		if err != nil {
 			scheduler.releaseSlots(count)
 			if ctx.Err() != nil {
@@ -137,11 +150,18 @@ func (scheduler *Scheduler) releaseSlots(count int) {
 
 // dispatch 分发消息，并把多余的槽位归还。
 func (scheduler *Scheduler) dispatch(ctx context.Context, handlerCtx context.Context, messages []*Message, reserved int) {
+	interval := scheduler.renewInterval()
 	for _, message := range messages {
 		scheduler.handlers.Add(1)
 		scheduler.processing.Add(1)
 		// 在交给执行器之前登记，保证从领取到处理完成期间租约都能被续期。
-		scheduler.addInflight(message.id, message.token)
+		scheduler.addInflight(message.id, message.token, message.lease)
+		// 租约比当前续期间隔还短时，续期协程要重新算一次间隔，
+		// 否则这条消息会在被续上之前就过期。
+		// 登记必须排在唤醒前面：续期协程重算间隔时要能看到这条消息的租约。
+		if message.lease > 0 && message.lease/3 < interval {
+			scheduler.wakeRenewer()
+		}
 		scheduler.executor(func() {
 			scheduler.execute(ctx, handlerCtx, message)
 		})
@@ -218,13 +238,15 @@ func (scheduler *Scheduler) acquire(ctx context.Context, limit int) (acquireResu
 	if len(raw) > 1 {
 		result.nextRunAt = int64Value(raw[1])
 	}
-	for i := 2; i+2 < len(raw); i += 3 {
+	// 每条消息返回 id、body、投递次数、租约四个字段
+	for i := 2; i+3 < len(raw); i += 4 {
 		result.messages = append(result.messages, &Message{
 			id:       stringValue(raw[i]),
 			queue:    scheduler.queue,
 			body:     stringValue(raw[i+1]),
 			attempts: int(int64Value(raw[i+2])),
 			token:    token,
+			lease:    time.Duration(int64Value(raw[i+3])) * time.Millisecond,
 		})
 	}
 	return result, nil
@@ -266,7 +288,11 @@ func (scheduler *Scheduler) nack(ctx context.Context, message *Message) {
 	}
 }
 
-// backoff 计算第 attempts 次投递失败后的退避时间，采用指数退避。
+// backoff 计算第 attempts 次投递失败后的退避时间。
+//
+// 采用指数退避，并叠加随机抖动：
+// 一批消息同时失败时如果都按同样的时间重试，就会形成周期性的尖峰，
+// 抖动能把这个尖峰摊平。
 func (scheduler *Scheduler) backoff(attempts int) time.Duration {
 	if attempts < 1 {
 		attempts = 1
@@ -275,12 +301,18 @@ func (scheduler *Scheduler) backoff(attempts int) time.Duration {
 	delay := scheduler.retryBackoff
 	for i := 1; i < attempts; i++ {
 		if delay >= scheduler.maxRetryBackoff/2 {
-			return scheduler.maxRetryBackoff
+			delay = scheduler.maxRetryBackoff
+			break
 		}
 		delay *= 2
 	}
 	if delay > scheduler.maxRetryBackoff {
-		return scheduler.maxRetryBackoff
+		delay = scheduler.maxRetryBackoff
+	}
+
+	delay = time.Duration(float64(delay) * (1 + (rand.Float64()*2-1)*backoffJitterRatio))
+	if delay > scheduler.maxRetryBackoff {
+		delay = scheduler.maxRetryBackoff
 	}
 	return delay
 }
@@ -288,32 +320,41 @@ func (scheduler *Scheduler) backoff(attempts int) time.Duration {
 // runReaper 定期回收租约过期的消息，重新放回待触发集合。
 // 消费进程异常退出时，消息就是靠这里恢复的。
 func (scheduler *Scheduler) runReaper(ctx context.Context) {
-	// 回收扫描本身很轻（一次 ZRANGEBYSCORE），因此保持固定的短周期，
-	// 让"消费者崩溃后消息被重新投递"的延迟尽可能小。
-	//
-	// 不能跟着租约时长一起变长：租约过期之后如果还要等很久才能被回收，
-	// 消息就会被白白拖延。
-	interval := time.Second
-	if half := scheduler.leaseDuration / 2; half < interval {
-		interval = half
-	}
-	if interval < 100*time.Millisecond {
-		interval = 100 * time.Millisecond
-	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(scheduler.reclaimInterval())
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if _, err := scheduler.requeue(ctx, scheduler.batchSize); err != nil {
+		case <-timer.C:
+			if _, err := scheduler.requeue(ctx, scheduler.reclaimBatchSize); err != nil {
 				scheduler.reportError(ctx, err)
 			}
+			timer.Reset(scheduler.reclaimInterval())
 		}
 	}
+}
+
+// reclaimInterval 返回回收器的扫描周期。
+//
+// 租约越短，消息过期后越应该马上被接管，所以周期取在途消息里最短租约
+// 与队列默认租约中较小者的一半：
+// 周期太长会让过期消息白白等在 inflight 里，周期太短又给 Redis 增加无谓的扫描压力。
+func (scheduler *Scheduler) reclaimInterval() time.Duration {
+	lease := scheduler.minInFlightLease()
+	if lease <= 0 || scheduler.leaseDuration < lease {
+		lease = scheduler.leaseDuration
+	}
+
+	interval := lease / 2
+	if interval > time.Second {
+		interval = time.Second
+	}
+	if interval < 100*time.Millisecond {
+		interval = 100 * time.Millisecond
+	}
+	return interval
 }
 
 // requeue 回收租约过期的消息。
@@ -329,19 +370,41 @@ func (scheduler *Scheduler) requeue(ctx context.Context, limit int) (int, error)
 // runRenewer 定期给仍在处理中的消息续期，
 // 避免处理耗时超过租约时消息被回收并重复投递。
 func (scheduler *Scheduler) runRenewer(ctx context.Context) {
-	// 续期必须明显早于租约到期，否则消息会被误判为超时。
-	interval := max(scheduler.leaseDuration/3, 200*time.Millisecond)
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(scheduler.renewInterval())
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-scheduler.renewWake:
+			// 出现了租约更短的消息，续期间隔要立刻跟着缩短
+			timer.Reset(scheduler.renewInterval())
+		case <-timer.C:
 			scheduler.renewLeases(ctx)
+			timer.Reset(scheduler.renewInterval())
 		}
+	}
+}
+
+// renewInterval 返回续期间隔。
+//
+// 取在途消息里最短租约的三分之一，保证最短的那条也能在到期前被续上；
+// 没有在途消息时用队列的默认租约。
+func (scheduler *Scheduler) renewInterval() time.Duration {
+	lease := scheduler.minInFlightLease()
+	if lease <= 0 {
+		lease = scheduler.leaseDuration
+	}
+	return max(lease/3, minRenewInterval)
+}
+
+// wakeRenewer 通知续期协程重新计算续期间隔。
+func (scheduler *Scheduler) wakeRenewer() {
+	select {
+	case scheduler.renewWake <- struct{}{}:
+	default:
+		// 已经有通知在排队了，不用重复发
 	}
 }
 
@@ -377,10 +440,10 @@ func (scheduler *Scheduler) renewLeases(ctx context.Context) {
 }
 
 // addInflight 登记一个正在处理中的消息。
-func (scheduler *Scheduler) addInflight(id string, token string) {
+func (scheduler *Scheduler) addInflight(id string, token string, lease time.Duration) {
 	scheduler.inFlightMu.Lock()
 	defer scheduler.inFlightMu.Unlock()
-	scheduler.inFlightIds[id] = token
+	scheduler.inFlightIds[id] = inFlightMessage{id: id, token: token, lease: lease}
 }
 
 // removeInflight 注销一个已经处理完的消息。
@@ -390,7 +453,7 @@ func (scheduler *Scheduler) addInflight(id string, token string) {
 func (scheduler *Scheduler) removeInflight(id string, token string) {
 	scheduler.inFlightMu.Lock()
 	defer scheduler.inFlightMu.Unlock()
-	if current, ok := scheduler.inFlightIds[id]; ok && current == token {
+	if current, ok := scheduler.inFlightIds[id]; ok && current.token == token {
 		delete(scheduler.inFlightIds, id)
 	}
 }
@@ -401,10 +464,24 @@ func (scheduler *Scheduler) snapshotInflight() []inFlightMessage {
 	defer scheduler.inFlightMu.Unlock()
 
 	messages := make([]inFlightMessage, 0, len(scheduler.inFlightIds))
-	for id, token := range scheduler.inFlightIds {
-		messages = append(messages, inFlightMessage{id: id, token: token})
+	for _, message := range scheduler.inFlightIds {
+		messages = append(messages, message)
 	}
 	return messages
+}
+
+// minInFlightLease 返回在途消息中最短的租约，没有在途消息时返回 0。
+func (scheduler *Scheduler) minInFlightLease() time.Duration {
+	scheduler.inFlightMu.Lock()
+	defer scheduler.inFlightMu.Unlock()
+
+	lease := time.Duration(0)
+	for _, message := range scheduler.inFlightIds {
+		if lease == 0 || message.lease < lease {
+			lease = message.lease
+		}
+	}
+	return lease
 }
 
 // nextWait 计算下一次轮询前的等待时间。

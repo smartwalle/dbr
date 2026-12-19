@@ -12,9 +12,14 @@
 //
 // 因为是至少一次语义，MessageHandler 必须保证幂等。
 //
+// 死信队列只收"处理函数返回 error"的失败：
+// 处理进程崩溃导致租约过期的消息会被重新投递，不会直接进入死信队列，
+// 但重新投递会计入投递次数，超过上限后再次失败仍然会进入死信队列。
+//
 // 队列名直接作为 Redis Cluster 的 hash tag，同一个队列的所有 key 因此落在同一个 slot，
 // Lua 脚本才能安全地跨 key 操作。队列名不能为空：
-// 空 hash tag 会让同一个队列的 key 分散到不同 slot，脚本就会报 CROSSSLOT。
+// 空 hash tag 会让同一个队列的 key 分散到不同 slot，脚本就会报 CROSSSLOT，
+// 因此队列名为空时所有操作都返回 ErrInvalidQueue。
 //
 // 存储结构：每个队列三个索引集合（待触发、inflight、死信），
 // 外加每条消息一个自己的 key（消息内容、投递次数、投递令牌都在这条 key 上）。
@@ -51,6 +56,21 @@ const defaultMaxBodySize = 1 << 10
 // 取 UUID 字符串的长度（36），足以容纳常见的业务 id。
 const maxMessageIdLength = 36
 
+// minLeaseDuration 是租约时长的下限，默认 1s。
+//
+// 租约到期之前必须有机会把续期请求发出去，而续期要走一次 Redis 往返；
+// 租约比这个下限还短时，续期赶不上过期，消息会被重复投递。
+// 租约还应当明显大于一次 Redis 往返的耗时。
+const minLeaseDuration = time.Second
+
+// defaultReclaimBatchSize 是回收器单次回收过期消息的数量，默认 100。
+//
+// 回收器大约每秒执行一次，因此它同时也是单实例的消息恢复速率上限。
+//
+// 过期消息的数量上界是集群的总并发量，所以 100 条足以覆盖常见部署；
+// 并发很高或实例很多时用 WithReclaimBatchSize 调大。
+const defaultReclaimBatchSize = 100
+
 // purgeBatchSize 是 Purge 每批清理的消息数量。
 //
 // 一批对应一次脚本执行，批次太大会让 Redis 卡住，太小则往返次数多；
@@ -76,9 +96,40 @@ const (
 	StateClosed
 )
 
+// MessageOption 用于设置单条消息的可选参数。
+type MessageOption func(options *messageOptions)
+
+// messageOptions 是单条消息的可选参数。
+type messageOptions struct {
+	// lease 是这条消息的租约时长。
+	lease time.Duration
+}
+
+// WithMessageLease 设置这条消息的租约时长，默认使用 WithLeaseDuration 的值。
+//
+// 租约决定消息被领取后多久会被自动回收、重新投递：
+// 处理者异常退出时，消息要等租约到期才会被其它实例接管，
+// 所以租约越长，崩溃后的恢复越慢，但重复投递的窗口也越大。
+//
+// 快的消息用短租约，实例挂掉后能更快被接管；
+// 慢的消息用长租约，可以减少"还在处理就被别人重投"的概率。
+// 租约必须明显大于一次 Redis 往返的耗时，否则续期来不及生效。
+//
+// 租约不得小于 1s：续期要走一次 Redis 往返，租约太短时续期赶不上过期，
+// 消息会被重复投递。调度时租约过小会返回 ErrLeaseTooShort。
+//
+// 传值不大于 0 时视为不设置。
+func WithMessageLease(duration time.Duration) MessageOption {
+	return func(options *messageOptions) {
+		if duration > 0 {
+			options.lease = duration
+		}
+	}
+}
+
 // Option 用于配置 Scheduler，采用函数式选项模式：
 //
-//	task := delaytask.New(client, "order",
+//	scheduler := delaytask.New(client, "order",
 //		delaytask.WithMaxInFlight(16),
 //		delaytask.WithLeaseDuration(time.Minute),
 //	)
@@ -105,15 +156,20 @@ func WithPollInterval(interval time.Duration) Option {
 	}
 }
 
-// WithBatchSize 设置单次从 Redis 领取的消息数量上限，默认 64。
+// WithReclaimBatchSize 设置回收器单次回收过期消息的数量上限，默认 100。
 //
-// 实际领取数量不会超过 WithMaxInFlight 限制的并发度：
-// 领取数取两者的较小值，因为领取的消息数超过可处理能力时，
-// 多出来的消息会白白占用租约，甚至在开始处理前就超时。
-func WithBatchSize(size int) Option {
+// 租约过期的消息由回收器重新放回待触发集合，回收器大约每秒执行一次，
+// 所以这个值就是单实例的消息恢复速率上限。
+//
+// 多个实例同时异常退出时，积压的过期消息越多，这个值就该调得越大，
+// 否则恢复速度跟不上消息过期的速度，消息会被延迟投递。
+//
+// 回收在一次 Lua 脚本里完成，条数越多单次脚本耗时越长；
+// 默认 100 条对应几百个 Redis 命令，亚毫秒级，不会明显阻塞 Redis。
+func WithReclaimBatchSize(size int) Option {
 	return func(scheduler *Scheduler) {
 		if size > 0 {
-			scheduler.batchSize = size
+			scheduler.reclaimBatchSize = size
 		}
 	}
 }
@@ -121,6 +177,11 @@ func WithBatchSize(size int) Option {
 // WithLeaseDuration 设置消息领取后的租约时长，默认 30s。
 // 租约到期后消息会被自动回收并重新投递，因此它必须大于业务处理的最长耗时，
 // 否则可能出现同一消息被并发处理。
+//
+// 这是队列级的默认值，单条消息可以用 WithMessageLease 覆盖。
+//
+// 租约不得小于 1s：续期要走一次 Redis 往返，租约太短时续期赶不上过期，
+// 消息会被重复投递。配置过小的租约会让 Start 返回 ErrLeaseTooShort。
 //
 // 处理时间超过租约时本包会自动续期，但续期要经过一次 Redis 往返，
 // 租约仍应留出足够余量以容忍网络抖动。
@@ -135,6 +196,10 @@ func WithLeaseDuration(duration time.Duration) Option {
 // WithMaxRetries 设置消息失败后的最大重试次数（不含首次投递），默认 3。
 // 例如设置为 3 表示最多投递 4 次，超过后进入死信队列。
 // 设置为 0 表示不重试，失败一次即进入死信队列。
+//
+// 投递次数包含因租约过期被回收后重新投递的次数；
+// 但只有处理函数返回 error 才会进入死信队列，
+// 因租约过期而重新投递的消息不会直接进入死信队列。
 func WithMaxRetries(retries int) Option {
 	return func(scheduler *Scheduler) {
 		if retries >= 0 {
@@ -254,15 +319,19 @@ type Scheduler struct {
 	// executor 决定消息处理函数在哪个协程里执行，默认是新建一个协程。
 	executor func(func())
 
-	maxInFlight     int
-	batchSize       int
-	maxBodySize     int
-	pollInterval    time.Duration
-	leaseDuration   time.Duration
-	maxRetries      int
-	retryBackoff    time.Duration
-	maxRetryBackoff time.Duration
-	commandTimeout  time.Duration
+	// renewWake 用来唤醒续期协程：
+	// 出现租约更短的消息时，续期间隔要跟着缩短，不能等到下一轮。
+	renewWake chan struct{}
+
+	maxInFlight      int
+	reclaimBatchSize int
+	maxBodySize      int
+	pollInterval     time.Duration
+	leaseDuration    time.Duration
+	maxRetries       int
+	retryBackoff     time.Duration
+	maxRetryBackoff  time.Duration
+	commandTimeout   time.Duration
 
 	mu            sync.Mutex
 	state         State
@@ -280,32 +349,33 @@ type Scheduler struct {
 
 	// inFlightMu 保护 inFlightIds。
 	inFlightMu sync.Mutex
-	// inFlightIds 记录本实例在途消息的 id 与投递令牌，
+	// inFlightIds 记录本实例在途消息的 id、投递令牌与租约，
 	// 续期时据此判断租约是否仍然属于自己。
-	inFlightIds map[string]string
+	inFlightIds map[string]inFlightMessage
 }
 
 // New 创建一个 Scheduler。queue 用于隔离不同业务的 Redis key，
 // 同时作为 Redis Cluster 的 hash tag，因此不能为空。
 func New(client redis.UniversalClient, queue string, opts ...Option) *Scheduler {
 	scheduler := &Scheduler{
-		client:          client,
-		queue:           queue,
-		scheduledKey:    internal.ScheduledKey(queue),
-		inFlightKey:     internal.InFlightKey(queue),
-		deadKey:         internal.DeadKey(queue),
-		msgKeyPrefix:    internal.MessageKeyPrefix(queue),
-		maxInFlight:     8,
-		batchSize:       64,
-		maxBodySize:     defaultMaxBodySize,
-		pollInterval:    500 * time.Millisecond,
-		leaseDuration:   30 * time.Second,
-		maxRetries:      3,
-		retryBackoff:    5 * time.Second,
-		maxRetryBackoff: 5 * time.Minute,
-		commandTimeout:  5 * time.Second,
-		executor:        defaultExecutor,
-		inFlightIds:     map[string]string{},
+		client:           client,
+		queue:            queue,
+		scheduledKey:     internal.ScheduledKey(queue),
+		inFlightKey:      internal.InFlightKey(queue),
+		deadKey:          internal.DeadKey(queue),
+		msgKeyPrefix:     internal.MessageKeyPrefix(queue),
+		maxInFlight:      8,
+		reclaimBatchSize: defaultReclaimBatchSize,
+		maxBodySize:      defaultMaxBodySize,
+		pollInterval:     500 * time.Millisecond,
+		leaseDuration:    30 * time.Second,
+		maxRetries:       3,
+		retryBackoff:     5 * time.Second,
+		maxRetryBackoff:  5 * time.Minute,
+		commandTimeout:   5 * time.Second,
+		executor:         defaultExecutor,
+		renewWake:        make(chan struct{}, 1),
+		inFlightIds:      map[string]inFlightMessage{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -322,8 +392,8 @@ func (scheduler *Scheduler) normalize() {
 	if scheduler.maxInFlight <= 0 {
 		scheduler.maxInFlight = 1
 	}
-	if scheduler.batchSize <= 0 {
-		scheduler.batchSize = 1
+	if scheduler.reclaimBatchSize <= 0 {
+		scheduler.reclaimBatchSize = defaultReclaimBatchSize
 	}
 	if scheduler.maxBodySize <= 0 {
 		scheduler.maxBodySize = defaultMaxBodySize
@@ -388,7 +458,9 @@ func (scheduler *Scheduler) OnPanic(handler PanicHandler) {
 //
 // 同一个 id 再次调度会覆盖之前的调度：消息内容被替换，投递次数重新计数，
 // 之前在待触发、inflight 或死信中的记录都会被清除。
-func (scheduler *Scheduler) Schedule(ctx context.Context, id string, body string, delay time.Duration) error {
+//
+// 租约小于 1s 时返回 ErrLeaseTooShort，消息内容超长时返回 ErrMessageTooLarge。
+func (scheduler *Scheduler) Schedule(ctx context.Context, id string, body string, delay time.Duration, opts ...MessageOption) error {
 	if id == "" || len(id) > maxMessageIdLength {
 		return ErrInvalidMessage
 	}
@@ -402,6 +474,16 @@ func (scheduler *Scheduler) Schedule(ctx context.Context, id string, body string
 		delay = 0
 	}
 
+	options := messageOptions{lease: scheduler.leaseDuration}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+	if options.lease < minLeaseDuration {
+		return ErrLeaseTooShort
+	}
+
 	keys := []string{
 		scheduler.scheduledKey,
 		scheduler.inFlightKey,
@@ -413,6 +495,7 @@ func (scheduler *Scheduler) Schedule(ctx context.Context, id string, body string
 		delay.Milliseconds(),
 		scheduler.maxBodySize,
 		scheduler.msgKeyPrefix,
+		options.lease.Milliseconds(),
 	}
 
 	ctx, cancel := scheduler.commandContext(ctx)
@@ -533,7 +616,9 @@ func (scheduler *Scheduler) Purge(ctx context.Context) error {
 //
 // 一个 Scheduler 只能启动一次：重复启动返回 ErrRunning，
 // 没有注册 MessageHandler 返回 ErrHandlerRequired，
-// 没有 Redis 客户端返回 ErrClientRequired。
+// 没有 Redis 客户端返回 ErrClientRequired，
+// 队列名为空返回 ErrInvalidQueue，
+// 租约小于 1s 返回 ErrLeaseTooShort。
 // 调用过 Stop、或者 Start 传入的 ctx 已经取消之后，再启动返回 ErrClosed。
 func (scheduler *Scheduler) Start(ctx context.Context) error {
 	if scheduler.handler.Load() == nil {
@@ -541,6 +626,12 @@ func (scheduler *Scheduler) Start(ctx context.Context) error {
 	}
 	if scheduler.client == nil {
 		return ErrClientRequired
+	}
+	if scheduler.queue == "" {
+		return ErrInvalidQueue
+	}
+	if scheduler.leaseDuration < minLeaseDuration {
+		return ErrLeaseTooShort
 	}
 
 	pingCtx, pingCancel := scheduler.commandContext(ctx)
@@ -669,17 +760,22 @@ func (scheduler *Scheduler) waitHandlers(ctx context.Context) error {
 	}
 }
 
-// commandContext 给 Redis 命令加上超时：
-// 命令不能无限期挂着，否则调度循环会被一次慢查询卡死。
-// check 返回执行命令前必须满足的条件。
-// 没有 Redis 客户端时所有命令都发不出去，直接报错总比在命令处 panic 好。
+// check 校验执行 Redis 命令的前提条件。
+//
+// 没有 Redis 客户端时所有命令都发不出去，直接报错总比在命令处 panic 好；
+// 队列名为空时同一个队列的各个 key 会落到不同的 slot，脚本会报 CROSSSLOT。
 func (scheduler *Scheduler) check() error {
 	if scheduler.client == nil {
 		return ErrClientRequired
 	}
+	if scheduler.queue == "" {
+		return ErrInvalidQueue
+	}
 	return nil
 }
 
+// commandContext 给 Redis 命令加上超时：
+// 命令不能无限期挂着，否则调度循环会被一次慢查询卡死。
 func (scheduler *Scheduler) commandContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, scheduler.commandTimeout)
 }

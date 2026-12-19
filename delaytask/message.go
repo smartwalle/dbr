@@ -2,6 +2,7 @@ package delaytask
 
 import (
 	"context"
+	"time"
 )
 
 // Message 表示一条被延迟投递的消息。
@@ -11,6 +12,10 @@ type Message struct {
 	queue    string
 	body     string
 	attempts int
+
+	// lease 是这条消息的租约时长：领取后超过这个时间还没有确认，
+	// 消息就会被回收并重新投递。
+	lease time.Duration
 
 	// token 是本次投递的唯一标识，确认与失败时必须带上它，
 	// 用于识别"这是不是本次投递"，避免过期的回调影响更新的投递。
