@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/smartwalle/dbr/examples"
 	"github.com/smartwalle/dbr/semaphore"
 	"github.com/smartwalle/dotenv"
 )
@@ -32,7 +33,7 @@ func main() {
 	}
 
 	// 所有实例共用同一个许可集合，这里限制同时最多 3 个任务在执行。
-	sem := semaphore.New(rClient, "semaphore-demo",
+	sem := semaphore.New(examples.NewRedisV9Adapter(rClient), "semaphore-demo",
 		semaphore.WithLimit(3),
 		semaphore.WithLease(30*time.Second),
 	)

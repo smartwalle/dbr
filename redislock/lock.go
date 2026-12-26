@@ -61,8 +61,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
+	"uuid"
+
+	"github.com/smartwalle/dbr"
 
 	"github.com/smartwalle/dbr/redislock/internal"
 )
@@ -180,13 +181,13 @@ func defaultOptions() *Options {
 // 一个 Locker 可以管理多个锁，每个锁用各自的锁名字获取。
 // Locker 自身不持有任何状态，可以并发使用。
 type Locker struct {
-	client redis.UniversalClient
+	client dbr.Client
 }
 
 // New 创建分布式锁。
 //
 // 锁的配置属于每一次加锁，调用 Lock 和 TryLock 时按需传入。
-func New(client redis.UniversalClient) *Locker {
+func New(client dbr.Client) *Locker {
 	return &Locker{
 		client: client,
 	}
@@ -283,9 +284,9 @@ func (l *Locker) TryLock(ctx context.Context, key string, opts ...Option) (*Mute
 //
 // 拿到锁返回锁的持有者，锁已被别人持有返回 ErrLockFailed。
 func (l *Locker) tryLock(ctx context.Context, lockKey string, options *Options) (*Mutex, error) {
-	var token = uuid.NewString()
+	var token = uuid.New().String()
 
-	acquired, err := internal.AcquireScript.Run(ctx, l.client,
+	acquired, err := l.client.RunScript(ctx, internal.AcquireScript,
 		[]string{lockKey}, token, options.Lease.Milliseconds()).Int()
 	if err != nil {
 		return nil, err

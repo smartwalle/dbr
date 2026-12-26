@@ -5,18 +5,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/smartwalle/dbr"
 )
 
 type Limiter struct {
-	client redis.UniversalClient
+	client dbr.Client
 
 	name     string // 令牌桶名称
 	capacity int    // 令牌桶容量
 	rate     int    // 每秒生成令牌数量
 }
 
-func New(client redis.UniversalClient, name string, capacity, rate int) *Limiter {
+func New(client dbr.Client, name string, capacity, rate int) *Limiter {
 	var limiter = &Limiter{}
 	limiter.client = client
 	limiter.name = name
@@ -41,14 +41,14 @@ func (limiter *Limiter) Allow(ctx context.Context, keys ...string) bool {
 		limiter.rate,
 		1,
 	}
-	value, err := acquireScript.Run(ctx, limiter.client, scriptKeys, scriptArgs...).Bool()
+	value, err := limiter.client.RunScript(ctx, acquireScript, scriptKeys, scriptArgs...).Bool()
 	if err != nil {
 		return false
 	}
 	return value
 }
 
-var acquireScript = redis.NewScript(`
+const acquireScript = `
 	-- KEYS[1] - key 名称
 	-- ARGV[1] - 当前时间(秒)
 	-- ARGV[2] - 令牌桶容量
@@ -82,4 +82,4 @@ var acquireScript = redis.NewScript(`
 	redis.call('EXPIRE', key, (capacity / rate) * 3)
 	
 	return allowed
-`)
+`

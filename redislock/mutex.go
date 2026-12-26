@@ -5,8 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
+	"github.com/smartwalle/dbr"
 	"github.com/smartwalle/dbr/redislock/internal"
 )
 
@@ -22,7 +21,7 @@ const (
 //
 // 释放之后再调用 Unlock、Renew 或 KeepAlive 返回 ErrLockNotHeld。
 type Mutex struct {
-	client redis.UniversalClient
+	client dbr.Client
 
 	// key 是锁在 Redis 里的 key，token 是这次加锁的持有者标识。
 	// 释放和续期都靠 token 确认操作的是自己持有的那一份锁。
@@ -62,7 +61,7 @@ func (m *Mutex) Unlock(ctx context.Context) error {
 	releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer releaseCancel()
 
-	released, err := internal.ReleaseScript.Run(releaseCtx, m.client,
+	released, err := m.client.RunScript(releaseCtx, internal.ReleaseScript,
 		[]string{m.key}, m.token).Int()
 	if err != nil {
 		return err
@@ -91,7 +90,7 @@ func (m *Mutex) Renew(ctx context.Context) error {
 		return ErrLockNotHeld
 	}
 
-	renewed, err := internal.RenewScript.Run(ctx, m.client,
+	renewed, err := m.client.RunScript(ctx, internal.RenewScript,
 		[]string{m.key}, m.token, m.lease.Milliseconds()).Int()
 	if err != nil {
 		return err
@@ -128,7 +127,7 @@ func (m *Mutex) KeepAlive(ctx context.Context) error {
 	m.mu.Unlock()
 
 	// 先同步续期一次：续不上就当场返回错误，不启动后台协程。
-	renewed, err := internal.RenewScript.Run(ctx, m.client,
+	renewed, err := m.client.RunScript(ctx, internal.RenewScript,
 		[]string{m.key}, token, lease.Milliseconds()).Int()
 	if err != nil {
 		return err
@@ -182,7 +181,7 @@ func (m *Mutex) keepAlive(ctx context.Context, token string, lease time.Duration
 
 // renew 续期一次，锁已经不属于当前持有者时清除持有状态。
 func (m *Mutex) renew(ctx context.Context, token string, lease time.Duration) error {
-	renewed, err := internal.RenewScript.Run(ctx, m.client,
+	renewed, err := m.client.RunScript(ctx, internal.RenewScript,
 		[]string{m.key}, token, lease.Milliseconds()).Int()
 	if err != nil {
 		return err

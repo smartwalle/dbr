@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/smartwalle/dbr/examples"
 	"github.com/smartwalle/dbr/tokenbucket"
 	"github.com/smartwalle/dotenv"
 )
@@ -22,7 +23,7 @@ func main() {
 
 	var rClient = redis.NewClient(opt)
 
-	var limiter = tokenbucket.New(rClient, "dbr:tokenbucket", 10, 1)
+	var limiter = tokenbucket.New(examples.NewRedisV9Adapter(rClient), "dbr:tokenbucket", 10, 1)
 
 	for i := 0; i < 11; i++ {
 		log.Println(limiter.Allow(context.Background(), "tb"))

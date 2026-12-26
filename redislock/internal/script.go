@@ -1,25 +1,18 @@
 package internal
 
-import (
-	_ "embed"
+import _ "embed"
 
-	"github.com/redis/go-redis/v9"
-)
-
+// AcquireScript 是获取锁的 Lua 脚本：锁不存在时写入持有者的 token，并设置过期时间。
+//
 //go:embed acquire.lua
-var acquireScriptSource string
+var AcquireScript string
 
-// AcquireScript 获取锁：锁不存在时写入持有者的 token，并设置过期时间。
-var AcquireScript = redis.NewScript(acquireScriptSource)
-
+// ReleaseScript 是释放锁的 Lua 脚本：只释放自己持有的那一份。
+//
 //go:embed release.lua
-var releaseScriptSource string
+var ReleaseScript string
 
-// ReleaseScript 释放锁：只释放自己持有的那一份。
-var ReleaseScript = redis.NewScript(releaseScriptSource)
-
+// RenewScript 是续期的 Lua 脚本：延长仍在持有中的锁的到期时间。
+//
 //go:embed renew.lua
-var renewScriptSource string
-
-// RenewScript 续期：延长仍在持有中的锁的到期时间。
-var RenewScript = redis.NewScript(renewScriptSource)
+var RenewScript string

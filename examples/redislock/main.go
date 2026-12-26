@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/smartwalle/dbr/examples"
 	"github.com/smartwalle/dbr/redislock"
 	"github.com/smartwalle/dotenv"
 )
@@ -37,7 +38,7 @@ func main() {
 
 // basicUsage 演示最基本的加锁 -> 执行业务 -> 解锁流程，以及重复解锁、非法锁名的错误。
 func basicUsage(ctx context.Context, rClient redis.UniversalClient) {
-	var locker = redislock.New(rClient)
+	var locker = redislock.New(examples.NewRedisV9Adapter(rClient))
 
 	mutex, err := locker.Lock(ctx, "demo",
 		redislock.WithLease(10*time.Second),
@@ -71,7 +72,7 @@ func basicUsage(ctx context.Context, rClient redis.UniversalClient) {
 func contendUsage(ctx context.Context, rClient redis.UniversalClient) {
 	const key = "contend"
 
-	var locker = redislock.New(rClient)
+	var locker = redislock.New(examples.NewRedisV9Adapter(rClient))
 
 	first, err := locker.Lock(ctx, key, redislock.WithLease(10*time.Second))
 	if err != nil {
@@ -102,7 +103,7 @@ func contendUsage(ctx context.Context, rClient redis.UniversalClient) {
 func renewUsage(ctx context.Context, rClient redis.UniversalClient) {
 	const key = "renew"
 
-	var locker = redislock.New(rClient)
+	var locker = redislock.New(examples.NewRedisV9Adapter(rClient))
 
 	mutex, err := locker.Lock(ctx, key)
 	if err != nil {
@@ -133,7 +134,7 @@ func renewUsage(ctx context.Context, rClient redis.UniversalClient) {
 func keepAliveUsage(ctx context.Context, rClient redis.UniversalClient) {
 	const key = "keepalive"
 
-	var locker = redislock.New(rClient)
+	var locker = redislock.New(examples.NewRedisV9Adapter(rClient))
 
 	// 租约小于 5 秒时不能开启后台续约，会返回 ErrLockLeaseTooShort。
 	short, err := locker.Lock(ctx, key+":short", redislock.WithLease(time.Second))

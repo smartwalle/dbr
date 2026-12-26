@@ -43,8 +43,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
+	"uuid"
+
+	"github.com/smartwalle/dbr"
 
 	"github.com/smartwalle/dbr/semaphore/internal"
 )
@@ -158,7 +159,7 @@ func defaultOptions() *Options {
 
 // Semaphore 是分布式信号量。
 type Semaphore struct {
-	client   redis.UniversalClient
+	client   dbr.Client
 	key      string
 	limitKey string
 	opts     *Options
@@ -172,7 +173,7 @@ type Semaphore struct {
 // 容量只保存在 Redis 里一份：Redis 里还没有记录容量时，初始容量会被写入一次并固定下来，
 // 之后只有 UpdateLimit 能改，所有实例看到的都是同一个容量。
 // 共用同一个信号量的实例应该配相同的初始容量，先写入的实例决定实际生效的值。
-func New(client redis.UniversalClient, name string, opts ...Option) *Semaphore {
+func New(client dbr.Client, name string, opts ...Option) *Semaphore {
 	options := defaultOptions()
 	for _, opt := range opts {
 		if opt != nil {
@@ -277,7 +278,7 @@ func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
 		return ErrInvalidLimit
 	}
 
-	return s.client.Set(ctx, s.limitKey, limit, 0).Err()
+	return s.client.Set(ctx, s.limitKey, strconv.Itoa(limit), 0).Err()
 }
 
 // Limit 返回当前生效的容量。
@@ -286,7 +287,7 @@ func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
 // Redis 里还没有记录容量时，这里会把初始容量写入一次，返回的就是写入后的值。
 // 记录的容量被绕过接口改坏时，兜底成初始容量并写回 Redis。
 func (s *Semaphore) Limit(ctx context.Context) (int, error) {
-	value, err := internal.LimitScript.Run(ctx, s.client,
+	value, err := s.client.RunScript(ctx, internal.LimitScript,
 		[]string{s.limitKey}, s.opts.Limit).Text()
 	if err != nil {
 		return 0, err
@@ -305,7 +306,7 @@ func (s *Semaphore) Limit(ctx context.Context) (int, error) {
 
 // Count 返回当前还在有效期内的许可数量，也就是此刻的实际占用数，用于监控和降级判断。
 func (s *Semaphore) Count(ctx context.Context) (int, error) {
-	return internal.CountScript.Run(ctx, s.client,
+	return s.client.RunScript(ctx, internal.CountScript,
 		[]string{s.key}).Int()
 }
 
@@ -313,13 +314,13 @@ func (s *Semaphore) Count(ctx context.Context) (int, error) {
 //
 // 每次尝试都用新的 token：拿到许可返回 permit，容量已满返回 ErrPermitUnavailable。
 func (s *Semaphore) tryAcquire(ctx context.Context) (*Permit, error) {
-	var token = uuid.NewString()
+	var token = uuid.New().String()
 
-	result, err := internal.AcquireScript.Run(ctx, s.client,
+	result, err := s.client.RunScript(ctx, internal.AcquireScript,
 		[]string{s.key, s.limitKey},
 		s.opts.Limit, s.opts.Lease.Milliseconds(), token).Int()
 	if err != nil {
-		// 请求可能已经被 Redis 执行（比如等待预算到点导致 go-redis 取消请求），
+		// 请求可能已经被 Redis 执行（比如等待预算到点导致 Redis 客户端取消请求），
 		// 这时 token 已经占了名额，但调用方没有拿到 Permit，只能干等到租约到期。
 		// 用独立 context 尽力清掉，避免白占一个名额。
 		if ctx.Err() != nil {
@@ -344,7 +345,7 @@ func (s *Semaphore) releaseUnknownToken(token string) {
 	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer releaseCancel()
 
-	_, _ = internal.ReleaseScript.Run(releaseCtx, s.client, []string{s.key}, token).Int()
+	_, _ = s.client.RunScript(releaseCtx, internal.ReleaseScript, []string{s.key}, token).Int()
 }
 
 // nextWait 返回下一次尝试之前的等待时长，在轮询间隔的一半到间隔本身之间抖动。

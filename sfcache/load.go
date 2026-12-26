@@ -3,11 +3,10 @@ package sfcache
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
+	"github.com/smartwalle/dbr"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -147,13 +146,13 @@ func WithWaitTimeout(timeout time.Duration) Option {
 //
 // KEYS[1]: lockKey，分布式锁 key。
 // ARGV[1]: lockValue，当前加载者持有的锁 token。
-var releaseScript = redis.NewScript(`
+const releaseScript = `
 		if redis.call("GET", KEYS[1]) == ARGV[1] then
 			return redis.call("DEL", KEYS[1])
 		else
 			return 0
 		end
-	`)
+	`
 
 // setValueScript 在确认加载结果仍有效后写入真实缓存。
 //
@@ -163,7 +162,7 @@ var releaseScript = redis.NewScript(`
 // ARGV[1]: lockValue，当前加载者持有的锁 token。
 // ARGV[2]: value，要写入真实缓存的字节内容。
 // ARGV[3]: expirationMillis，真实缓存过期时间，单位毫秒；小于等于 0 表示不过期。
-var setValueScript = redis.NewScript(`
+const setValueScript = `
 		if redis.call("GET", KEYS[1]) == ARGV[1] then
 			if tonumber(ARGV[3]) > 0 then
 				redis.call("SET", KEYS[2], ARGV[2], "PX", ARGV[3])
@@ -175,7 +174,7 @@ var setValueScript = redis.NewScript(`
 		else
 			return 0
 		end
-	`)
+	`
 
 // setEmptyScript 在确认加载结果仍有效后写入 emptyKey。
 //
@@ -185,7 +184,7 @@ var setValueScript = redis.NewScript(`
 // ARGV[1]: lockValue，当前加载者持有的锁 token。
 // ARGV[2]: emptyValue，写入 emptyKey 的标记值。
 // ARGV[3]: expirationMillis，emptyKey 过期时间，单位毫秒；小于等于 0 表示不过期。
-var setEmptyScript = redis.NewScript(`
+const setEmptyScript = `
 		if redis.call("GET", KEYS[1]) == ARGV[1] then
 			redis.call("DEL", KEYS[2])
 			if tonumber(ARGV[3]) > 0 then
@@ -197,7 +196,7 @@ var setEmptyScript = redis.NewScript(`
 		else
 			return 0
 		end
-	`)
+	`
 
 // Load 从 Redis 缓存中加载数据，如果缓存未命中，则通过 fn 从数据源获取数据并写入缓存。
 // 它同时处理两类常见缓存问题：
@@ -211,13 +210,13 @@ var setEmptyScript = redis.NewScript(`
 //  3. 重试与超时: 支持配置加载、写入、锁租约和等待超时。
 //
 // fn 应区分“数据不存在”和“临时错误”：只有返回 ErrNotFound 才会写入负面缓存。
-// 同一 client/key 的并发调用会共享最先进入 singleflight 的 fn 和 opts，调用方应保证同一 key 的加载语义一致。
+// 同一 key 的并发调用会共享最先进入 singleflight 的 fn 和 opts，调用方应保证同一 key 的加载语义一致。
 // 如果使用 Redis Cluster，调用方应自行使用 hash tag 保证 key、key:lock、key:empty 落在同一 slot。
-func Load(ctx context.Context, client redis.UniversalClient, key string, fn func(context.Context) ([]byte, error), opts ...Option) (value []byte, err error) {
+func Load(ctx context.Context, client dbr.Client, key string, fn func(context.Context) ([]byte, error), opts ...Option) (value []byte, err error) {
 	loadOpts := newOptions(opts...)
 
 	// 先用本地 singleflight 合并同一进程内的并发请求，避免大量 goroutine 同时竞争 Redis 锁。
-	resultCh := loadGroup.DoChan(loadGroupKey(client, key), func() (any, error) {
+	resultCh := loadGroup.DoChan(key, func() (any, error) {
 		// 底层共享加载不能绑定第一个调用者的取消信号，否则第一个请求超时会连带影响其它等待者。
 		return load(context.WithoutCancel(ctx), client, key, fn, loadOpts)
 	})
@@ -232,11 +231,6 @@ func Load(ctx context.Context, client redis.UniversalClient, key string, fn func
 		}
 		return result.Val.([]byte), nil
 	}
-}
-
-func loadGroupKey(client any, key string) string {
-	// client 指针参与 key，避免同进程内不同 Redis client/DB 的同名 key 被错误合并。
-	return fmt.Sprintf("%p:%s", client, key)
 }
 
 // newOptions 应用用户配置并填充默认值。
@@ -269,7 +263,7 @@ func newOptions(opts ...Option) *Options {
 
 // load 是 Load 的跨进程并发控制实现。它先读真实缓存和 emptyKey，
 // 未命中时尝试获取 Redis 锁；未获取到锁的请求会轮询等待其它加载者写入结果。
-func load(ctx context.Context, client redis.UniversalClient, key string, fn func(context.Context) ([]byte, error), opts *Options) (value []byte, err error) {
+func load(ctx context.Context, client dbr.Client, key string, fn func(context.Context) ([]byte, error), opts *Options) (value []byte, err error) {
 	var lockKey = key + ":lock"
 	var emptyKey = key + ":empty"
 
@@ -316,14 +310,14 @@ func load(ctx context.Context, client redis.UniversalClient, key string, fn func
 }
 
 // getCached 返回真实缓存命中结果；如果 emptyKey 存在，则返回 ErrNotFound。
-func getCached(ctx context.Context, client redis.UniversalClient, key string, emptyKey string) ([]byte, bool, error) {
+func getCached(ctx context.Context, client dbr.Client, key string, emptyKey string) ([]byte, bool, error) {
 	// 真实缓存优先级高于 emptyKey；写入真实值时会删除 emptyKey。
 	value, err := client.Get(ctx, key).Bytes()
 	if err == nil {
 		// found=true 表示已经拿到真实缓存，调用方可以直接返回 value。
 		return value, true, nil
 	}
-	if !errors.Is(err, redis.Nil) {
+	if !client.IsNil(err) {
 		// Redis 读取异常不能当作缓存未命中，否则会绕过缓存保护直接回源。
 		return value, false, err
 	}
@@ -344,12 +338,12 @@ func getCached(ctx context.Context, client redis.UniversalClient, key string, em
 }
 
 // loadLocked 在持有 Redis 锁后执行 fn，并根据结果写入真实缓存或 emptyKey。
-func loadLocked(ctx context.Context, client redis.UniversalClient, key string, emptyKey string, lockKey string, lockValue string, fn func(context.Context) ([]byte, error), opts *Options) (value []byte, err error) {
+func loadLocked(ctx context.Context, client dbr.Client, key string, emptyKey string, lockKey string, lockValue string, fn func(context.Context) ([]byte, error), opts *Options) (value []byte, err error) {
 	defer func() {
 		// 使用不继承取消信号的 context 释放锁，避免上游 ctx 取消后锁只能等 TTL 过期。
 		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 		defer releaseCancel()
-		_ = releaseScript.Run(releaseCtx, client, []string{lockKey}, lockValue).Err()
+		_ = client.RunScript(releaseCtx, releaseScript, []string{lockKey}, lockValue).Err()
 	}()
 
 	var found bool
@@ -409,7 +403,7 @@ func loadLocked(ctx context.Context, client redis.UniversalClient, key string, e
 
 // getStaleResult 只处理 ErrStaleResult：当前加载结果不能写入时，尝试读取其它加载者已经写入的最新结果。
 // 正常写入路径不会调用该函数；stale 路径最多额外执行一次 GET，以及未命中时一次 EXISTS。
-func getStaleResult(ctx context.Context, client redis.UniversalClient, key string, emptyKey string, err error) ([]byte, error) {
+func getStaleResult(ctx context.Context, client dbr.Client, key string, emptyKey string, err error) ([]byte, error) {
 	if !errors.Is(err, ErrStaleResult) {
 		return nil, err
 	}
@@ -425,13 +419,13 @@ func getStaleResult(ctx context.Context, client redis.UniversalClient, key strin
 }
 
 // setValue 在确认当前加载结果仍有效后写入真实缓存，并删除 emptyKey。
-func setValue(ctx context.Context, client redis.UniversalClient, key string, emptyKey string, lockKey string, lockValue string, value []byte, expiration time.Duration, timeout time.Duration) error {
+func setValue(ctx context.Context, client dbr.Client, key string, emptyKey string, lockKey string, lockValue string, value []byte, expiration time.Duration, timeout time.Duration) error {
 	// 写入也要有独立超时；LockTimeout 会默认覆盖 LoadTimeout+WriteTimeout。
 	writeCtx, writeCancel := context.WithTimeout(ctx, timeout)
 	defer writeCancel()
 
 	// 脚本会先校验 lockValue，确认当前加载结果仍然属于最新持有者，再写 key 并删除 emptyKey。
-	stored, err := setValueScript.Run(writeCtx, client, []string{lockKey, key, emptyKey}, lockValue, value, durationMilliseconds(expiration)).Int()
+	stored, err := client.RunScript(writeCtx, setValueScript, []string{lockKey, key, emptyKey}, lockValue, value, durationMilliseconds(expiration)).Int()
 	if err != nil {
 		return err
 	}
@@ -443,13 +437,13 @@ func setValue(ctx context.Context, client redis.UniversalClient, key string, emp
 }
 
 // setEmpty 在确认当前加载结果仍有效后写入 emptyKey，并删除真实缓存。
-func setEmpty(ctx context.Context, client redis.UniversalClient, key string, emptyKey string, lockKey string, lockValue string, expiration time.Duration, timeout time.Duration) error {
+func setEmpty(ctx context.Context, client dbr.Client, key string, emptyKey string, lockKey string, lockValue string, expiration time.Duration, timeout time.Duration) error {
 	// 写 emptyKey 与写真实缓存一样需要受 WriteTimeout 约束。
 	writeCtx, writeCancel := context.WithTimeout(ctx, timeout)
 	defer writeCancel()
 
 	// 脚本会先校验 lockValue，再删除真实缓存并写入 emptyKey，保证空结果和真实结果不会同时有效。
-	stored, err := setEmptyScript.Run(writeCtx, client, []string{lockKey, key, emptyKey}, lockValue, "1", durationMilliseconds(expiration)).Int()
+	stored, err := client.RunScript(writeCtx, setEmptyScript, []string{lockKey, key, emptyKey}, lockValue, "1", durationMilliseconds(expiration)).Int()
 	if err != nil {
 		return err
 	}

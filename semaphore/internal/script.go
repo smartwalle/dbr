@@ -1,37 +1,28 @@
 package internal
 
-import (
-	_ "embed"
+import _ "embed"
 
-	"github.com/redis/go-redis/v9"
-)
-
+// AcquireScript 是获取许可的 Lua 脚本：先回收过期许可，再判断还有没有名额。
+//
 //go:embed acquire.lua
-var acquireScriptSource string
+var AcquireScript string
 
-// AcquireScript 获取许可：先回收过期许可，再判断还有没有名额。
-var AcquireScript = redis.NewScript(acquireScriptSource)
-
+// ReleaseScript 是释放许可的 Lua 脚本：只移除自己持有的那一份。
+//
 //go:embed release.lua
-var releaseScriptSource string
+var ReleaseScript string
 
-// ReleaseScript 释放许可：只移除自己持有的那一份。
-var ReleaseScript = redis.NewScript(releaseScriptSource)
-
+// RenewScript 是续租的 Lua 脚本：延长仍在持有中的许可的到期时间。
+//
 //go:embed renew.lua
-var renewScriptSource string
+var RenewScript string
 
-// RenewScript 续租：延长仍在持有中的许可的到期时间。
-var RenewScript = redis.NewScript(renewScriptSource)
-
+// LimitScript 是读取当前生效容量的 Lua 脚本：还没有记录容量时写入初始容量。
+//
 //go:embed limit.lua
-var limitScriptSource string
+var LimitScript string
 
-// LimitScript 读取当前生效的容量：还没有记录容量时写入初始容量。
-var LimitScript = redis.NewScript(limitScriptSource)
-
+// CountScript 是统计当前还在有效期内许可数量的 Lua 脚本。
+//
 //go:embed count.lua
-var countScriptSource string
-
-// CountScript 统计当前还在有效期内的许可数量。
-var CountScript = redis.NewScript(countScriptSource)
+var CountScript string
