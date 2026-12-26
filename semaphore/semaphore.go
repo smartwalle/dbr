@@ -70,9 +70,6 @@ var (
 )
 
 const (
-	// defaultName 是信号量名字为空时使用的名字。
-	defaultName = "default"
-
 	// defaultLimit 是容量小于等于 0 时使用的容量。
 	defaultLimit = 1
 
@@ -167,7 +164,7 @@ type Semaphore struct {
 
 // New 创建一个分布式信号量。
 //
-// name 是信号量的名字，共用同一个信号量的实例必须传一样的名字，为空时使用默认名字。
+// name 是信号量的名字，共用同一个信号量的实例必须传一样的名字。
 // 初始容量用 WithLimit 设置，也就是同一时刻最多允许多少个持有者，默认是 1。
 //
 // 容量只保存在 Redis 里一份：Redis 里还没有记录容量时，初始容量会被写入一次并固定下来，
@@ -179,10 +176,6 @@ func New(client dbr.Client, name string, opts ...Option) *Semaphore {
 		if opt != nil {
 			opt(options)
 		}
-	}
-
-	if name == "" {
-		name = defaultName
 	}
 
 	return &Semaphore{
