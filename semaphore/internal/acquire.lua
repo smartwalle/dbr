@@ -13,7 +13,7 @@ local token = ARGV[3]
 
 -- 容量以 Redis 里记录的为准，所有实例看到的是同一个值。
 local limit = tonumber(redis.call('GET', limitKey))
-if not limit or limit <= 0 then
+if not limit or limit <= 0 or limit ~= math.floor(limit) then
 	-- 还没有记录容量时写入初始容量，只写一次：
 	-- SETNX 保证并发下只有一个实例写入成功。
 	if redis.call('SETNX', limitKey, ARGV[1]) == 1 then
@@ -28,7 +28,7 @@ end
 -- 并把它写回 Redis，各个实例看到的还是同一个容量。
 -- Lua 脚本在 Redis 里是原子执行的，中间不会有别的命令插进来，
 -- 所以这里直接覆盖不会误伤并发执行的 UpdateLimit。
-if not limit or limit <= 0 then
+if not limit or limit <= 0 or limit ~= math.floor(limit) then
 	redis.call('SET', limitKey, ARGV[1])
 	limit = initialLimit
 end

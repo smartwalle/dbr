@@ -107,7 +107,7 @@ type Options struct {
 	// 租约小于 5 秒时不能开启后台续期，调用 KeepAlive 返回 ErrLeaseTooShort。
 	Lease time.Duration
 
-	// RetryDelay 等待许可时的轮询间隔，实际间隔会抖动。零值表示使用默认值（20 毫秒）。
+	// RetryDelay 等待许可时的轮询间隔，实际间隔会抖动。零值表示使用默认值（50 毫秒）。
 	RetryDelay time.Duration
 }
 
@@ -137,7 +137,7 @@ func WithLease(lease time.Duration) Option {
 	}
 }
 
-// WithRetryDelay 设置等待许可时的轮询间隔，默认 20 毫秒。
+// WithRetryDelay 设置等待许可时的轮询间隔，默认 50 毫秒。
 // 小于 1 毫秒的值按默认间隔处理。
 func WithRetryDelay(delay time.Duration) Option {
 	return func(opts *Options) {
@@ -208,7 +208,7 @@ func (s *Semaphore) Acquire(ctx context.Context, timeout time.Duration) (*Permit
 	defer acquireCancel()
 
 	// 轮询期间复用同一个 timer。
-	var timer = time.NewTimer(s.opts.RetryDelay)
+	var timer = time.NewTimer(nextWait(s.opts.RetryDelay))
 	defer timer.Stop()
 
 	for {
@@ -319,6 +319,12 @@ func (s *Semaphore) tryAcquire(ctx context.Context) (*Permit, error) {
 		[]string{s.key, s.limitKey},
 		s.opts.Limit, s.opts.Lease.Milliseconds(), token).Int()
 	if err != nil {
+		// 请求可能已经被 Redis 执行（比如等待预算到点导致 go-redis 取消请求），
+		// 这时 token 已经占了名额，但调用方没有拿到 Permit，只能干等到租约到期。
+		// 用独立 context 尽力清掉，避免白占一个名额。
+		if ctx.Err() != nil {
+			go s.releaseUnknownToken(token)
+		}
 		return nil, err
 	}
 	if result != 1 {
@@ -331,6 +337,14 @@ func (s *Semaphore) tryAcquire(ctx context.Context) (*Permit, error) {
 		token:  token,
 		held:   true,
 	}, nil
+}
+
+// releaseUnknownToken 尽力释放一个申请结果不确定的 token。
+func (s *Semaphore) releaseUnknownToken(token string) {
+	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer releaseCancel()
+
+	_, _ = internal.ReleaseScript.Run(releaseCtx, s.client, []string{s.key}, token).Int()
 }
 
 // nextWait 返回下一次尝试之前的等待时长，在轮询间隔的一半到间隔本身之间抖动。
