@@ -16,8 +16,19 @@ var ErrNotFound = errors.New("sfcache: not found")
 // ErrStaleResult 表示本次加载结果已经失效，不能再写入缓存。
 var ErrStaleResult = errors.New("sfcache: stale result")
 
-// loadGroup 合并同一进程内同一 client/key 的并发加载请求，降低 Redis 锁和数据源压力。
-var loadGroup singleflight.Group
+// Loader 是缓存数据加载器，负责在实例内合并并发加载同一 key 的请求。
+//
+// 同一个 Loader 的并发 Load 会共享一次加载，不同 Loader 之间互不影响；
+// 应长期复用一个 Loader，不要每次 Load 都新建。
+type Loader struct {
+	client dbr.Client
+	group  singleflight.Group
+}
+
+// New 创建一个 Loader。
+func New(client dbr.Client) *Loader {
+	return &Loader{client: client}
+}
 
 const (
 	// defaultEmptyExpiration 是空结果负面缓存的默认过期时间。
@@ -212,13 +223,13 @@ const setEmptyScript = `
 // fn 应区分“数据不存在”和“临时错误”：只有返回 ErrNotFound 才会写入负面缓存。
 // 同一 key 的并发调用会共享最先进入 singleflight 的 fn 和 opts，调用方应保证同一 key 的加载语义一致。
 // 如果使用 Redis Cluster，调用方应自行使用 hash tag 保证 key、key:lock、key:empty 落在同一 slot。
-func Load(ctx context.Context, client dbr.Client, key string, fn func(context.Context) ([]byte, error), opts ...Option) (value []byte, err error) {
+func (l *Loader) Load(ctx context.Context, key string, fn func(context.Context) ([]byte, error), opts ...Option) (value []byte, err error) {
 	loadOpts := newOptions(opts...)
 
 	// 先用本地 singleflight 合并同一进程内的并发请求，避免大量 goroutine 同时竞争 Redis 锁。
-	resultCh := loadGroup.DoChan(key, func() (any, error) {
+	resultCh := l.group.DoChan(key, func() (any, error) {
 		// 底层共享加载不能绑定第一个调用者的取消信号，否则第一个请求超时会连带影响其它等待者。
-		return load(context.WithoutCancel(ctx), client, key, fn, loadOpts)
+		return load(context.WithoutCancel(ctx), l.client, key, fn, loadOpts)
 	})
 
 	select {
