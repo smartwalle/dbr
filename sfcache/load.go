@@ -7,6 +7,7 @@ import (
 	"uuid"
 
 	"github.com/smartwalle/dbr"
+	"github.com/smartwalle/dbr/sfcache/internal"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -222,7 +223,8 @@ const setEmptyScript = `
 //
 // fn 应区分“数据不存在”和“临时错误”：只有返回 ErrNotFound 才会写入负面缓存。
 // 同一 key 的并发调用会共享最先进入 singleflight 的 fn 和 opts，调用方应保证同一 key 的加载语义一致。
-// 如果使用 Redis Cluster，调用方应自行使用 hash tag 保证 key、key:lock、key:empty 落在同一 slot。
+// key 是业务上的缓存 key 名，不用自己拼 Redis key 前缀：包内部统一加 dbr:sfcache:{key} 的前缀，
+// key、key:lock、key:empty 共用同一个 hash tag，使用 Redis Cluster 时落在同一个 slot。
 func (l *Loader) Load(ctx context.Context, key string, fn func(context.Context) ([]byte, error), opts ...Option) (value []byte, err error) {
 	loadOpts := newOptions(opts...)
 
@@ -274,9 +276,10 @@ func newOptions(opts ...Option) *Options {
 
 // load 是 Load 的跨进程并发控制实现。它先读真实缓存和 emptyKey，
 // 未命中时尝试获取 Redis 锁；未获取到锁的请求会轮询等待其它加载者写入结果。
-func load(ctx context.Context, client dbr.Client, key string, fn func(context.Context) ([]byte, error), opts *Options) (value []byte, err error) {
-	var lockKey = key + ":lock"
-	var emptyKey = key + ":empty"
+func load(ctx context.Context, client dbr.Client, name string, fn func(context.Context) ([]byte, error), opts *Options) (value []byte, err error) {
+	var key = internal.CacheKey(name)
+	var lockKey = internal.LockKey(name)
+	var emptyKey = internal.EmptyKey(name)
 
 	var waitCtx = ctx
 	var waitCancel context.CancelFunc
