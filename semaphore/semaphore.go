@@ -280,18 +280,13 @@ func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
 // Redis 里还没有记录容量时，这里会把初始容量写入一次，返回的就是写入后的值。
 // 记录的容量被绕过接口改坏时，兜底成初始容量并写回 Redis。
 func (s *Semaphore) Limit(ctx context.Context) (int, error) {
-	value, err := s.client.RunScript(ctx, internal.LimitScript,
-		[]string{s.limitKey}, s.opts.Limit).Text()
+	limit, err := s.client.RunScript(ctx, internal.LimitScript,
+		[]string{s.limitKey}, s.opts.Limit).Int()
 	if err != nil {
 		return 0, err
 	}
-
-	limit, err := strconv.Atoi(value)
-	if err != nil {
-		return 0, fmt.Errorf("semaphore: invalid limit value %q: %w", value, err)
-	}
 	if limit <= 0 {
-		return 0, fmt.Errorf("semaphore: invalid limit value %q", value)
+		return 0, fmt.Errorf("semaphore: invalid limit value %d", limit)
 	}
 
 	return limit, nil
