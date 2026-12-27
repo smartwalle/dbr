@@ -23,7 +23,7 @@ var _ dbr.Client = (*RedisV9Adapter)(nil)
 
 // RunScript 执行 source 这段 Lua 脚本。
 func (a *RedisV9Adapter) RunScript(ctx context.Context, source string, keys []string, args ...any) dbr.ScriptResult {
-	return redis.NewScript(source).Run(ctx, a.client, keys, args...)
+	return a.client.Eval(ctx, source, keys, args...)
 }
 
 // Set 设置字符串 key，expiration 为 0 表示不过期。
