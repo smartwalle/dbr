@@ -52,7 +52,7 @@ func (limiter *RateLimiter) Allow(ctx context.Context, keys ...string) bool {
 		limiter.rate,
 		1,
 	}
-	value, err := limiter.client.RunScript(ctx, acquireScript, scriptKeys, scriptArgs...).Bool()
+	value, err := limiter.client.Eval(ctx, acquireScript, scriptKeys, scriptArgs...).Bool()
 	if err != nil {
 		return false
 	}

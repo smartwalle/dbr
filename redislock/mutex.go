@@ -61,7 +61,7 @@ func (m *Mutex) Unlock(ctx context.Context) error {
 	releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer releaseCancel()
 
-	released, err := m.client.RunScript(releaseCtx, internal.ReleaseScript,
+	released, err := m.client.Eval(releaseCtx, internal.ReleaseScript,
 		[]string{m.key}, m.token).Int()
 	if err != nil {
 		return err
@@ -90,7 +90,7 @@ func (m *Mutex) Renew(ctx context.Context) error {
 		return ErrLockNotHeld
 	}
 
-	renewed, err := m.client.RunScript(ctx, internal.RenewScript,
+	renewed, err := m.client.Eval(ctx, internal.RenewScript,
 		[]string{m.key}, m.token, m.lease.Milliseconds()).Int()
 	if err != nil {
 		return err
@@ -127,7 +127,7 @@ func (m *Mutex) KeepAlive(ctx context.Context) error {
 	m.mu.Unlock()
 
 	// 先同步续期一次：续不上就当场返回错误，不启动后台协程。
-	renewed, err := m.client.RunScript(ctx, internal.RenewScript,
+	renewed, err := m.client.Eval(ctx, internal.RenewScript,
 		[]string{m.key}, token, lease.Milliseconds()).Int()
 	if err != nil {
 		return err
@@ -181,7 +181,7 @@ func (m *Mutex) keepAlive(ctx context.Context, token string, lease time.Duration
 
 // renew 续期一次，锁已经不属于当前持有者时清除持有状态。
 func (m *Mutex) renew(ctx context.Context, token string, lease time.Duration) error {
-	renewed, err := m.client.RunScript(ctx, internal.RenewScript,
+	renewed, err := m.client.Eval(ctx, internal.RenewScript,
 		[]string{m.key}, token, lease.Milliseconds()).Int()
 	if err != nil {
 		return err
