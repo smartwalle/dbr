@@ -31,6 +31,9 @@ type Client interface {
 
 	// Exists 判断 key 是否存在。
 	Exists(ctx context.Context, key string) IntResult
+
+	// Ping 检查 Redis 连接是否可用。
+	Ping(ctx context.Context) StatusResult
 }
 
 // StatusResult 是状态类命令（如 SET）的执行结果，由适配层实现。
@@ -90,4 +93,7 @@ type ScriptResult interface {
 
 	// Bool 返回布尔型脚本结果。
 	Bool() (bool, error)
+
+	// Slice 返回数组型脚本结果。
+	Slice() ([]any, error)
 }

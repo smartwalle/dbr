@@ -51,6 +51,11 @@ func (a *RedisV9Adapter) Exists(ctx context.Context, key string) dbr.IntResult {
 	return a.client.Exists(ctx, key)
 }
 
+// Ping 检查 Redis 连接是否可用。
+func (a *RedisV9Adapter) Ping(ctx context.Context) dbr.StatusResult {
+	return a.client.Ping(ctx)
+}
+
 var _ dbr.ScriptResult = (*redis.Cmd)(nil)
 var _ dbr.StatusResult = (*redis.StatusCmd)(nil)
 var _ dbr.BoolResult = (*redis.BoolCmd)(nil)
