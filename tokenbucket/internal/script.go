@@ -31,5 +31,8 @@ if allowed then
 end
 
 redis.call('EXPIRE', key, math.max(1, math.ceil(capacity * 3 / rate)))
-return allowed
+if allowed then
+	return 1
+end
+return 0
 `
