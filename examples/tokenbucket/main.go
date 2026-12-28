@@ -26,6 +26,10 @@ func main() {
 	var limiter = tokenbucket.New(examples.NewRedisV9Adapter(rClient), "dbr:tokenbucket", 10, 1)
 
 	for i := 0; i < 11; i++ {
-		log.Println(limiter.Allow(context.Background(), "tb"))
+		allowed, err := limiter.Allow(context.Background(), "tb")
+		if err != nil {
+			log.Fatalln(err)
+		}
+		log.Println(allowed)
 	}
 }

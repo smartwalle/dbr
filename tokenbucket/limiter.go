@@ -32,10 +32,10 @@ func New(client dbr.Client, name string, capacity, rate int) *RateLimiter {
 // Allow 尝试消耗 1 个令牌，成功返回 true。
 //
 // keys 用于区分同一个 name 下的不同子桶，最终 key 由 name 和各 key 用 ":" 拼接。
-// Redis 出错时返回 false。
-func (limiter *RateLimiter) Allow(ctx context.Context, keys ...string) bool {
+// Redis 出错时返回 error。
+func (limiter *RateLimiter) Allow(ctx context.Context, keys ...string) (bool, error) {
 	if limiter.capacity <= 0 || limiter.rate <= 0 {
-		return false
+		return false, nil
 	}
 
 	var paths = make([]string, 1, len(keys)+1)
@@ -54,9 +54,9 @@ func (limiter *RateLimiter) Allow(ctx context.Context, keys ...string) bool {
 	}
 	value, err := limiter.client.Eval(ctx, acquireScript, scriptKeys, scriptArgs...).Bool()
 	if err != nil {
-		return false
+		return false, err
 	}
-	return value
+	return value, nil
 }
 
 const acquireScript = `
