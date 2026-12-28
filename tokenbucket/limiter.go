@@ -8,6 +8,10 @@ import (
 )
 
 // RateLimiter 是一个分布式令牌桶。相同 name 的 RateLimiter 共用同一个桶。
+//
+// 采用 GCRA（Generic Cell Rate Algorithm）实现：capacity 是桶容量，表示可连续突发的请求数；
+// rate 是每秒补充的令牌数量。每次请求消耗 1 个令牌，Redis 里只保存一个理论到达时间 TAT。
+// 时间使用 Redis 服务端时间，不受实例之间的时钟偏差影响。
 type RateLimiter struct {
 	client dbr.Client
 

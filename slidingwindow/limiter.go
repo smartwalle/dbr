@@ -1,9 +1,3 @@
-// Package slidingwindow 提供基于 Redis 的滑动窗口限流。
-//
-// 每个窗口 key 独立计数：每次请求在 ZSET 里记录一个带时间戳的成员，判断前先移除窗口外的成员，
-// 再统计窗口内的请求数。窗口时间使用 Redis 服务端时间，不受实例之间的时钟偏差影响。
-//
-// 本包依赖 EVAL / EVALSHA 命令，实例上禁用这两个命令时本包无法工作。
 package slidingwindow
 
 import (
@@ -18,6 +12,9 @@ import (
 const defaultWindow = time.Minute
 
 // RateLimiter 是滑动窗口限流器。相同 name 的 RateLimiter 共用同一个窗口。
+//
+// 每个窗口 key 独立计数：每次请求在 ZSET 里记录一个带时间戳的成员，判断前先移除窗口外的成员，
+// 再统计窗口内的请求数。窗口时间使用 Redis 服务端时间，不受实例之间的时钟偏差影响。
 type RateLimiter struct {
 	client dbr.Client
 
