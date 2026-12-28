@@ -25,10 +25,10 @@ type RateLimiter struct {
 
 // New 创建滑动窗口限流器。
 //
-// 相同 name 的实例共用同一个窗口。window 小于等于 0 时使用默认窗口（1 分钟）。
+// 相同 name 的实例共用同一个窗口。window 小于 1 毫秒时使用默认窗口（1 分钟）。
 // max 小于等于 0 时不做限制，Allow 直接返回 true。
 func New(client dbr.Client, name string, window time.Duration, max int) *RateLimiter {
-	if window <= 0 {
+	if window < time.Millisecond {
 		window = defaultWindow
 	}
 	return &RateLimiter{
