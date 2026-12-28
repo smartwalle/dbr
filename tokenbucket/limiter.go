@@ -31,7 +31,9 @@ func New(client dbr.Client, name string, capacity, rate int) *RateLimiter {
 
 // Allow 尝试消耗 1 个令牌，成功返回 true。
 //
-// keys 用于区分同一个 name 下的不同子桶，最终 Redis key 为 dbr:tokenbucket:{name}:key1:key2... 的形式。
+// 不传 keys 时使用默认桶，Redis key 为 dbr:tokenbucket:{name}。
+// 传了 keys 时使用独立的子桶，Redis key 为 dbr:tokenbucket:{name}:key1:key2...。
+// 注意：子桶不会和默认桶共享计数，各子桶之间也各自独立计数；它们只共用同一个 RateLimiter 的 capacity/rate 配置。
 // Redis 出错时返回 error。
 func (limiter *RateLimiter) Allow(ctx context.Context, keys ...string) (bool, error) {
 	if limiter.capacity <= 0 || limiter.rate <= 0 {
