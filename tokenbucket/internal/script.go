@@ -2,8 +2,8 @@ package internal
 
 // AllowScript 是令牌桶取令牌的 Lua 脚本。
 //
-// 脚本按 Redis 服务端时间补充令牌：容量 capacity、每秒补充 rate 个令牌，
-// 每次请求消耗 requested 个（目前固定为 1）。桶的 tokens 和 refill_time 存在同一个 hash 里。
+// 采用 GCRA（Generic Cell Rate Algorithm）：容量 capacity 对应 burst，每秒补充 rate 个令牌，
+// 每次请求消耗 requested 个（目前固定为 1）；Redis 里只保存一个理论到达时间 TAT。
 //
 // 参数：
 //
@@ -19,20 +19,20 @@ local requested = tonumber(ARGV[3])
 local timeParts = redis.call('TIME')
 local now = tonumber(timeParts[1]) * 1000 + math.floor(tonumber(timeParts[2]) / 1000)
 
-local tokens = tonumber(redis.call('HGET', key, 'tokens')) or capacity
-local refillTime = tonumber(redis.call('HGET', key, 'refill_time')) or now
+local interval = 1000 * requested / rate
+local burstOffset = 1000 * capacity / rate
 
-local elapsedTime = now - refillTime
-local refillTokens = math.min(capacity, tokens + elapsedTime * rate / 1000)
-local allowed = refillTokens >= requested
-
-if allowed then
-	redis.call('HSET', key, 'tokens', refillTokens - requested, 'refill_time', now)
+local tat = tonumber(redis.call('GET', key))
+if not tat then
+	tat = now
 end
 
-redis.call('EXPIRE', key, math.max(1, math.ceil(capacity * 3 / rate)))
-if allowed then
-	return 1
+local newTat = math.max(tat, now) + interval
+if now < newTat - burstOffset then
+	redis.call('EXPIRE', key, math.max(1, math.ceil(capacity * 3 / rate)))
+	return 0
 end
-return 0
+
+redis.call('SET', key, tostring(newTat), 'EX', math.max(1, math.ceil(capacity * 3 / rate)))
+return 1
 `
