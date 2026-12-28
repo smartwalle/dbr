@@ -226,7 +226,7 @@ func (scheduler *Scheduler) acquire(ctx context.Context, limit int) (acquireResu
 	cmdCtx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
 
-	raw, err := scheduler.client.Eval(cmdCtx, internal.AcquireScript, keys, args...).Slice()
+	raw, err := scheduler.client.RunScript(cmdCtx, internal.AcquireScript, keys, args...).Slice()
 	if err != nil {
 		return acquireResult{}, err
 	}
@@ -264,7 +264,7 @@ func (scheduler *Scheduler) ack(ctx context.Context, message *Message) {
 	cmdCtx, cancel := scheduler.commandContext(context.WithoutCancel(ctx))
 	defer cancel()
 
-	if err := scheduler.client.Eval(cmdCtx, internal.AckScript, keys, args...).Err(); err != nil {
+	if err := scheduler.client.RunScript(cmdCtx, internal.AckScript, keys, args...).Err(); err != nil {
 		// 确认失败时消息不会被删除，租约到期后会被重新投递（至少一次语义）。
 		scheduler.reportError(ctx, err)
 	}
@@ -283,7 +283,7 @@ func (scheduler *Scheduler) nack(ctx context.Context, message *Message) {
 	cmdCtx, cancel := scheduler.commandContext(context.WithoutCancel(ctx))
 	defer cancel()
 
-	if err := scheduler.client.Eval(cmdCtx, internal.NackScript, keys, args...).Err(); err != nil {
+	if err := scheduler.client.RunScript(cmdCtx, internal.NackScript, keys, args...).Err(); err != nil {
 		scheduler.reportError(ctx, err)
 	}
 }
@@ -355,7 +355,7 @@ func (scheduler *Scheduler) requeue(ctx context.Context, limit int) (int, error)
 	cmdCtx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
 
-	return scheduler.client.Eval(cmdCtx, internal.RequeueScript, keys, limit, scheduler.msgKeyPrefix).Int()
+	return scheduler.client.RunScript(cmdCtx, internal.RequeueScript, keys, limit, scheduler.msgKeyPrefix).Int()
 }
 
 // runRenewer 定期给仍在处理中的消息续期，
@@ -421,7 +421,7 @@ func (scheduler *Scheduler) renewLeases(ctx context.Context) {
 		}
 
 		cmdCtx, cancel := scheduler.commandContext(ctx)
-		err := scheduler.client.Eval(cmdCtx, internal.RenewScript,
+		err := scheduler.client.RunScript(cmdCtx, internal.RenewScript,
 			[]string{scheduler.inFlightKey}, args...).Err()
 		cancel()
 		if err != nil {

@@ -12,11 +12,11 @@ type Client interface {
 	// IsNil 判断 err 是否为 Get 的未命中错误。
 	IsNil(err error) bool
 
-	// Eval 执行 source 这段 Lua 脚本。
+	// RunScript 执行 source 这段 Lua 脚本。
 	//
 	// keys 是脚本的 KEYS，args 是脚本的 ARGV。
 	// 返回的 ScriptResult 只能按脚本实际返回的类型读取，调用方用 Err 取执行错误。
-	Eval(ctx context.Context, source string, keys []string, args ...any) ScriptResult
+	RunScript(ctx context.Context, source string, keys []string, args ...any) ScriptResult
 
 	// Set 设置字符串 key，expiration 为 0 表示不过期。
 	//

@@ -61,7 +61,7 @@ func (p *Permit) Release(ctx context.Context) error {
 	releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer releaseCancel()
 
-	released, err := p.client.Eval(releaseCtx, internal.ReleaseScript,
+	released, err := p.client.RunScript(releaseCtx, internal.ReleaseScript,
 		[]string{p.key}, p.token).Int()
 	if err != nil {
 		return err
@@ -90,7 +90,7 @@ func (p *Permit) Renew(ctx context.Context) error {
 		return ErrPermitNotHeld
 	}
 
-	renewed, err := p.client.Eval(ctx, internal.RenewScript,
+	renewed, err := p.client.RunScript(ctx, internal.RenewScript,
 		[]string{p.key}, p.token, p.lease.Milliseconds()).Int()
 	if err != nil {
 		return err
@@ -127,7 +127,7 @@ func (p *Permit) KeepAlive(ctx context.Context) error {
 	p.mu.Unlock()
 
 	// 先同步续租一次：续不上就当场返回错误，不启动后台协程。
-	renewed, err := p.client.Eval(ctx, internal.RenewScript,
+	renewed, err := p.client.RunScript(ctx, internal.RenewScript,
 		[]string{p.key}, token, lease.Milliseconds()).Int()
 	if err != nil {
 		return err
@@ -181,7 +181,7 @@ func (p *Permit) keepAlive(ctx context.Context, token string, lease time.Duratio
 
 // renew 续租一次，许可已经不属于当前持有者时清除持有状态。
 func (p *Permit) renew(ctx context.Context, token string, lease time.Duration) error {
-	renewed, err := p.client.Eval(ctx, internal.RenewScript,
+	renewed, err := p.client.RunScript(ctx, internal.RenewScript,
 		[]string{p.key}, token, lease.Milliseconds()).Int()
 	if err != nil {
 		return err

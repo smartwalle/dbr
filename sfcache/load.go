@@ -301,7 +301,7 @@ func loadLocked(ctx context.Context, client dbr.Client, key string, emptyKey str
 		// 使用不继承取消信号的 context 释放锁，避免上游 ctx 取消后锁只能等 TTL 过期。
 		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 		defer releaseCancel()
-		_ = client.Eval(releaseCtx, internal.ReleaseScript, []string{lockKey}, lockValue).Err()
+		_ = client.RunScript(releaseCtx, internal.ReleaseScript, []string{lockKey}, lockValue).Err()
 	}()
 
 	var found bool
@@ -383,7 +383,7 @@ func setValue(ctx context.Context, client dbr.Client, key string, emptyKey strin
 	defer writeCancel()
 
 	// 脚本会先校验 lockValue，确认当前加载结果仍然属于最新持有者，再写 key 并删除 emptyKey。
-	stored, err := client.Eval(writeCtx, internal.SetValueScript, []string{lockKey, key, emptyKey}, lockValue, value, durationMilliseconds(expiration)).Int()
+	stored, err := client.RunScript(writeCtx, internal.SetValueScript, []string{lockKey, key, emptyKey}, lockValue, value, durationMilliseconds(expiration)).Int()
 	if err != nil {
 		return err
 	}
@@ -401,7 +401,7 @@ func setEmpty(ctx context.Context, client dbr.Client, key string, emptyKey strin
 	defer writeCancel()
 
 	// 脚本会先校验 lockValue，再删除真实缓存并写入 emptyKey，保证空结果和真实结果不会同时有效。
-	stored, err := client.Eval(writeCtx, internal.SetEmptyScript, []string{lockKey, key, emptyKey}, lockValue, "1", durationMilliseconds(expiration)).Int()
+	stored, err := client.RunScript(writeCtx, internal.SetEmptyScript, []string{lockKey, key, emptyKey}, lockValue, "1", durationMilliseconds(expiration)).Int()
 	if err != nil {
 		return err
 	}

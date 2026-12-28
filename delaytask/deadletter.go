@@ -23,7 +23,7 @@ func (scheduler *Scheduler) DeadMessages(ctx context.Context, limit int) ([]*Mes
 	ctx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
 
-	raw, err := scheduler.client.Eval(ctx, internal.DeadMessagesScript,
+	raw, err := scheduler.client.RunScript(ctx, internal.DeadMessagesScript,
 		[]string{scheduler.deadKey}, limit, scheduler.msgKeyPrefix).Slice()
 	if err != nil {
 		return nil, err
@@ -65,7 +65,7 @@ func (scheduler *Scheduler) RetryDead(ctx context.Context, id string) (bool, err
 	ctx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
 
-	value, err := scheduler.client.Eval(ctx, internal.RetryDeadScript, keys, id, scheduler.msgKeyPrefix).Int()
+	value, err := scheduler.client.RunScript(ctx, internal.RetryDeadScript, keys, id, scheduler.msgKeyPrefix).Int()
 	if err != nil {
 		return false, err
 	}
@@ -91,5 +91,5 @@ func (scheduler *Scheduler) PurgeDead(ctx context.Context, before time.Time, lim
 	ctx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
 
-	return scheduler.client.Eval(ctx, internal.PurgeDeadScript, keys, before.UnixMilli(), limit, scheduler.msgKeyPrefix).Int()
+	return scheduler.client.RunScript(ctx, internal.PurgeDeadScript, keys, before.UnixMilli(), limit, scheduler.msgKeyPrefix).Int()
 }

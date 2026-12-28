@@ -21,8 +21,8 @@ func NewRedisV9Adapter(client redis.UniversalClient) *RedisV9Adapter {
 
 var _ dbr.Client = (*RedisV9Adapter)(nil)
 
-// Eval 执行 source 这段 Lua 脚本。
-func (a *RedisV9Adapter) Eval(ctx context.Context, source string, keys []string, args ...any) dbr.ScriptResult {
+// RunScript 执行 source 这段 Lua 脚本。
+func (a *RedisV9Adapter) RunScript(ctx context.Context, source string, keys []string, args ...any) dbr.ScriptResult {
 	return a.client.Eval(ctx, source, keys, args...)
 }
 

@@ -61,7 +61,7 @@ func (limiter *RateLimiter) Allow(ctx context.Context, keys ...string) (bool, er
 		limiter.max,
 		uuid.New().String(),
 	}
-	value, err := limiter.client.Eval(ctx, internal.AllowScript, scriptKeys, scriptArgs...).Bool()
+	value, err := limiter.client.RunScript(ctx, internal.AllowScript, scriptKeys, scriptArgs...).Bool()
 	if err != nil {
 		return false, err
 	}

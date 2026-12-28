@@ -286,7 +286,7 @@ func (l *Locker) TryLock(ctx context.Context, key string, opts ...Option) (*Mute
 func (l *Locker) tryLock(ctx context.Context, lockKey string, options *Options) (*Mutex, error) {
 	var token = uuid.New().String()
 
-	acquired, err := l.client.Eval(ctx, internal.AcquireScript,
+	acquired, err := l.client.RunScript(ctx, internal.AcquireScript,
 		[]string{lockKey}, token, options.Lease.Milliseconds()).Int()
 	if err != nil {
 		return nil, err

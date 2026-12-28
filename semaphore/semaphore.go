@@ -280,7 +280,7 @@ func (s *Semaphore) UpdateLimit(ctx context.Context, limit int) error {
 // Redis 里还没有记录容量时，这里会把初始容量写入一次，返回的就是写入后的值。
 // 记录的容量被绕过接口改坏时，兜底成初始容量并写回 Redis。
 func (s *Semaphore) Limit(ctx context.Context) (int, error) {
-	limit, err := s.client.Eval(ctx, internal.LimitScript,
+	limit, err := s.client.RunScript(ctx, internal.LimitScript,
 		[]string{s.limitKey}, s.opts.Limit).Int()
 	if err != nil {
 		return 0, err
@@ -294,7 +294,7 @@ func (s *Semaphore) Limit(ctx context.Context) (int, error) {
 
 // Count 返回当前还在有效期内的许可数量，也就是此刻的实际占用数，用于监控和降级判断。
 func (s *Semaphore) Count(ctx context.Context) (int, error) {
-	return s.client.Eval(ctx, internal.CountScript,
+	return s.client.RunScript(ctx, internal.CountScript,
 		[]string{s.key}).Int()
 }
 
@@ -304,7 +304,7 @@ func (s *Semaphore) Count(ctx context.Context) (int, error) {
 func (s *Semaphore) tryAcquire(ctx context.Context) (*Permit, error) {
 	var token = uuid.New().String()
 
-	result, err := s.client.Eval(ctx, internal.AcquireScript,
+	result, err := s.client.RunScript(ctx, internal.AcquireScript,
 		[]string{s.key, s.limitKey},
 		s.opts.Limit, s.opts.Lease.Milliseconds(), token).Int()
 	if err != nil {
@@ -333,7 +333,7 @@ func (s *Semaphore) releaseUnknownToken(token string) {
 	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer releaseCancel()
 
-	_, _ = s.client.Eval(releaseCtx, internal.ReleaseScript, []string{s.key}, token).Int()
+	_, _ = s.client.RunScript(releaseCtx, internal.ReleaseScript, []string{s.key}, token).Int()
 }
 
 // nextWait 返回下一次尝试之前的等待时长，在轮询间隔的一半到间隔本身之间抖动。

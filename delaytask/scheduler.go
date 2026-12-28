@@ -503,7 +503,7 @@ func (scheduler *Scheduler) Schedule(ctx context.Context, id string, body string
 	defer cancel()
 
 	// 脚本返回 0 表示消息内容超过大小上限，脚本内没有做任何修改。
-	value, err := scheduler.client.Eval(ctx, internal.ScheduleScript, keys, args...).Int()
+	value, err := scheduler.client.RunScript(ctx, internal.ScheduleScript, keys, args...).Int()
 	if err != nil {
 		return err
 	}
@@ -536,7 +536,7 @@ func (scheduler *Scheduler) Cancel(ctx context.Context, id string) (bool, error)
 	ctx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
 
-	value, err := scheduler.client.Eval(ctx, internal.CancelScript, keys, args...).Int()
+	value, err := scheduler.client.RunScript(ctx, internal.CancelScript, keys, args...).Int()
 	if err != nil {
 		return false, err
 	}
@@ -554,7 +554,7 @@ func (scheduler *Scheduler) Stats(ctx context.Context) (Stats, error) {
 	ctx, cancel := scheduler.commandContext(ctx)
 	defer cancel()
 
-	raw, err := scheduler.client.Eval(ctx, internal.StatsScript,
+	raw, err := scheduler.client.RunScript(ctx, internal.StatsScript,
 		[]string{scheduler.scheduledKey, scheduler.inFlightKey, scheduler.deadKey}).Slice()
 	if err != nil {
 		return Stats{}, err
@@ -600,7 +600,7 @@ func (scheduler *Scheduler) Purge(ctx context.Context) error {
 	defer cancel()
 
 	for {
-		removed, err := scheduler.client.Eval(ctx, internal.PurgeScript, keys, scheduler.msgKeyPrefix, purgeBatchSize).Int()
+		removed, err := scheduler.client.RunScript(ctx, internal.PurgeScript, keys, scheduler.msgKeyPrefix, purgeBatchSize).Int()
 		if err != nil {
 			return err
 		}
