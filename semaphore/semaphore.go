@@ -29,6 +29,8 @@
 // 任务执行时间不确定时，要么把租约设得比任务最长执行时间更宽，
 // 要么在执行期间定期调用 Renew 续租，
 // 要么调用 KeepAlive 让它在后台自动续租。
+// 调用 KeepAlive 后要监听它返回的 channel：channel 关闭说明后台续租已停止，
+// 不是自己主动停止时，必须立即放弃临界区。
 //
 // 租约到期时间用 Redis 服务端时间计算，不受实例之间时钟偏差影响。
 //
@@ -67,6 +69,9 @@ var (
 	// ErrLeaseTooShort 表示租约时长太短，不满足后台续租的最小要求。
 	// 后台续租要求 Lease 大于等于 5 秒。
 	ErrLeaseTooShort = errors.New("semaphore: lease too short")
+
+	// ErrKeepAliveStarted 表示后台续租已经成功启动过，不能重复启动。
+	ErrKeepAliveStarted = errors.New("semaphore: keepalive already started")
 )
 
 const (

@@ -31,11 +31,12 @@ type Permit struct {
 	// lease 是这份许可的租约时长，续期时按它延长到期时间。
 	lease time.Duration
 
-	// mu 保护 token、held 和 cancel：
+	// mu 保护 token、held、keepAliveCancel 和 keepAliveStarted：
 	// 它们由调用方和后台续期的协程共同访问。
-	mu     sync.Mutex
-	held   bool
-	cancel context.CancelFunc
+	mu               sync.Mutex
+	held             bool
+	keepAliveCancel  context.CancelFunc
+	keepAliveStarted bool
 }
 
 // Release 归还这份许可。
@@ -52,9 +53,9 @@ func (p *Permit) Release(ctx context.Context) error {
 	}
 
 	// 先停掉后台续租：释放过程中许可不能再被续上。
-	if p.cancel != nil {
-		p.cancel()
-		p.cancel = nil
+	if p.keepAliveCancel != nil {
+		p.keepAliveCancel()
+		p.keepAliveCancel = nil
 	}
 
 	// 释放许可用独立的 context：调用方的 context 取消时也要把许可还回去。
@@ -105,22 +106,30 @@ func (p *Permit) Renew(ctx context.Context) error {
 // KeepAlive 为许可启动后台续租，直到 ctx 取消或续租失败。
 //
 // 调用方需要在成功获取许可后显式调用此方法，Acquire/TryAcquire 不会自动启用后台续租。
-// 启动失败会同步返回错误；启动成功后，后台续租失败会直接停止。
+// 启动失败会同步返回错误；启动成功后，返回的 channel 会在后台续租停止时关闭。
+//
+// 返回的 channel 在以下情况关闭：ctx 取消、Release 归还许可，
+// 或者后台续租失败（Redis 出错，或者许可已经不属于当前持有者）。
+// 调用方没有主动停止续租而 channel 被关闭时，说明续租已经失败，必须立即停止临界区。
 //
 // 租约必须不小于 5 秒，否则返回 ErrLeaseTooShort。
 // 后台续租只延长租约，不负责归还许可：许可用完仍然要调用 Release。
 //
 // ctx 决定后台续租的存活时间：传请求级的 context，请求结束续期就跟着停了。
-// 重复调用会替换掉上一个后台续租，不会同时续同一份许可。
-func (p *Permit) KeepAlive(ctx context.Context) error {
+// KeepAlive 只能成功启动一次，重复调用返回 ErrKeepAliveStarted。
+func (p *Permit) KeepAlive(ctx context.Context) (<-chan struct{}, error) {
 	p.mu.Lock()
 	if !p.held {
 		p.mu.Unlock()
-		return ErrPermitNotHeld
+		return nil, ErrPermitNotHeld
 	}
 	if p.lease < defaultKeepAliveMinLease {
 		p.mu.Unlock()
-		return ErrLeaseTooShort
+		return nil, ErrLeaseTooShort
+	}
+	if p.keepAliveStarted {
+		p.mu.Unlock()
+		return nil, ErrKeepAliveStarted
 	}
 	var token = p.token
 	var lease = p.lease
@@ -130,11 +139,11 @@ func (p *Permit) KeepAlive(ctx context.Context) error {
 	renewed, err := p.client.RunScript(ctx, internal.RenewScript,
 		[]string{p.key}, token, lease.Milliseconds()).Int()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if renewed != 1 {
 		p.clear(token)
-		return ErrPermitNotHeld
+		return nil, ErrPermitNotHeld
 	}
 
 	keepAliveCtx, keepAliveCancel := context.WithCancel(ctx)
@@ -143,22 +152,28 @@ func (p *Permit) KeepAlive(ctx context.Context) error {
 	if !p.held || p.token != token {
 		p.mu.Unlock()
 		keepAliveCancel()
-		return ErrPermitNotHeld
+		return nil, ErrPermitNotHeld
 	}
-	// 重复启动后台续租时先取消上一个，避免两个协程同时续同一份许可。
-	if p.cancel != nil {
-		p.cancel()
+	// 并发调用可能都通过了上面的初步检查，这里持锁再确认一次。
+	if p.keepAliveStarted {
+		p.mu.Unlock()
+		keepAliveCancel()
+		return nil, ErrKeepAliveStarted
 	}
-	p.cancel = keepAliveCancel
+	p.keepAliveStarted = true
+	p.keepAliveCancel = keepAliveCancel
 	p.mu.Unlock()
 
-	go p.keepAlive(keepAliveCtx, token, lease)
+	go p.keepAlive(keepAliveCtx, token, lease, keepAliveCancel)
 
-	return nil
+	return keepAliveCtx.Done(), nil
 }
 
 // keepAlive 后台续租协程：按固定间隔把许可的到期时间往后延。
-func (p *Permit) keepAlive(ctx context.Context, token string, lease time.Duration) {
+// 退出时取消 keepAliveCtx，关闭它交给调用方的 Done channel。
+func (p *Permit) keepAlive(ctx context.Context, token string, lease time.Duration, cancel context.CancelFunc) {
+	defer cancel()
+
 	var ticker = time.NewTicker(keepAliveDelay(lease))
 	defer ticker.Stop()
 
@@ -171,7 +186,6 @@ func (p *Permit) keepAlive(ctx context.Context, token string, lease time.Duratio
 				return
 			}
 			// 续租失败（Redis 出错，或者许可已经不属于当前持有者）就停止续租。
-			// 许可还有没有效，调用方在 Release 或 Renew 的返回值里能看到。
 			if err := p.renew(ctx, token, lease); err != nil {
 				return
 			}

@@ -34,14 +34,22 @@
 //	}
 //	defer mutex.Unlock(ctx)
 //
-//	// 后台续期，锁到期前会自动延长。
-//	if err = mutex.KeepAlive(ctx); err != nil {
+//	// 后台续期，锁到期前会自动延长；返回的 channel 在后台续租停止时关闭。
+//	done, err := mutex.KeepAlive(ctx)
+//	if err != nil {
 //		return err
 //	}
 //
 //	// 关键步骤之间用 Renew 做心跳：Renew 报错说明锁已经不属于自己了，必须放弃临界区。
 //	if err = mutex.Renew(ctx); err != nil {
 //		return err
+//	}
+//
+//	// 还要监听 done：没有主动停止续租而 done 被关闭，说明续租失败，必须立即停止临界区。
+//	select {
+//	case <-done:
+//		return
+//	default:
 //	}
 //
 // 部署注意事项：
@@ -80,6 +88,9 @@ var (
 	// ErrLockLeaseTooShort 表示锁的租约时长太短，不满足后台续期的最小要求。
 	// 后台续期要求租约时长大于等于 5 秒。
 	ErrLockLeaseTooShort = errors.New("redislock: lock lease too short")
+
+	// ErrKeepAliveStarted 表示后台续租已经成功启动过，不能重复启动。
+	ErrKeepAliveStarted = errors.New("redislock: keepalive already started")
 
 	// ErrInvalidKey 表示传入的锁名字不合法。
 	// 常见原因：锁名字为空，或者只有空白字符。

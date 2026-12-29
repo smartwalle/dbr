@@ -141,7 +141,7 @@ func keepAliveUsage(ctx context.Context, rClient redis.UniversalClient) {
 	if err != nil {
 		log.Fatalln("lock error:", err)
 	}
-	if err = short.KeepAlive(ctx); errors.Is(err, redislock.ErrLockLeaseTooShort) {
+	if _, err = short.KeepAlive(ctx); errors.Is(err, redislock.ErrLockLeaseTooShort) {
 		log.Println("租约小于 5 秒，返回 ErrLockLeaseTooShort，符合预期")
 	}
 	// 它的租约只有 1 秒，等它自己过期就行。
@@ -152,10 +152,17 @@ func keepAliveUsage(ctx context.Context, rClient redis.UniversalClient) {
 	}
 
 	// 启动后台续约，锁会在到期前被自动延长。
-	if err = mutex.KeepAlive(ctx); err != nil {
+	// 返回的 done 在后台续租停止时关闭；没有主动停止而被关闭，说明续租失败，要立即停止临界区。
+	done, err := mutex.KeepAlive(ctx)
+	if err != nil {
 		log.Fatalln("keep alive error:", err)
 	}
 	log.Println("已开启后台续约")
+
+	go func() {
+		<-done
+		log.Println("后台续租已停止")
+	}()
 
 	// 业务执行时间超过租约时长，因为有后台续约，锁依然有效。
 	time.Sleep(5 * time.Second)
