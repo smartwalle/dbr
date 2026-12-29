@@ -38,41 +38,89 @@ type Client interface {
 
 // StatusResult 是状态类命令（如 SET）的执行结果，由适配层实现。
 type StatusResult interface {
+	// Err 返回命令执行的错误。
+	Err() error
+
 	// Result 返回命令结果和错误。
 	Result() (string, error)
 
-	// Err 返回命令执行的错误。
-	Err() error
+	// Val 返回命令结果。
+	Val() string
+
+	// String 返回命令的字符串表示。
+	String() string
+
+	// Bytes 返回命令结果和错误。
+	Bytes() ([]byte, error)
 }
 
 // StringResult 是 Get 命令的执行结果，由适配层实现。
 type StringResult interface {
+	// Err 返回命令执行的错误。
+	Err() error
+
 	// Result 返回字符串结果和错误。
 	Result() (string, error)
+
+	// Val 返回字符串结果。
+	Val() string
+
+	// String 返回命令的字符串表示。
+	String() string
 
 	// Bytes 返回命令结果和错误。
 	Bytes() ([]byte, error)
 
-	// Err 返回命令执行的错误。
-	Err() error
+	// Bool 将命令结果解析为 bool。
+	Bool() (bool, error)
+
+	// Int 将命令结果解析为 int。
+	Int() (int, error)
+
+	// Int64 将命令结果解析为 int64。
+	Int64() (int64, error)
+
+	// Uint64 将命令结果解析为 uint64。
+	Uint64() (uint64, error)
+
+	// Float32 将命令结果解析为 float32。
+	Float32() (float32, error)
+
+	// Float64 将命令结果解析为 float64。
+	Float64() (float64, error)
 }
 
 // BoolResult 是 SetNX 命令的执行结果，由适配层实现。
 type BoolResult interface {
+	// Err 返回命令执行的错误。
+	Err() error
+
 	// Result 返回命令结果和错误。
 	Result() (bool, error)
 
-	// Err 返回命令执行的错误。
-	Err() error
+	// Val 返回命令结果。
+	Val() bool
+
+	// String 返回命令的字符串表示。
+	String() string
 }
 
 // IntResult 是 Exists 命令的执行结果，由适配层实现。
 type IntResult interface {
+	// Err 返回命令执行的错误。
+	Err() error
+
 	// Result 返回命令结果和错误。
 	Result() (int64, error)
 
-	// Err 返回命令执行的错误。
-	Err() error
+	// Val 返回命令结果。
+	Val() int64
+
+	// String 返回命令的字符串表示。
+	String() string
+
+	// Uint64 返回 uint64 型命令结果。
+	Uint64() (uint64, error)
 }
 
 // ScriptResult 是脚本执行结果，由适配层实现。
@@ -82,11 +130,29 @@ type ScriptResult interface {
 	// Err 返回脚本执行的错误。
 	Err() error
 
+	// Result 返回脚本执行结果和错误。
+	Result() (any, error)
+
+	// Val 返回脚本执行结果。
+	Val() any
+
+	// String 返回脚本结果的字符串表示。
+	String() string
+
 	// Int 返回整数型脚本结果。
 	Int() (int, error)
 
 	// Int64 返回 int64 型脚本结果。
 	Int64() (int64, error)
+
+	// Uint64 返回 uint64 型脚本结果。
+	Uint64() (uint64, error)
+
+	// Float32 返回 float32 型脚本结果。
+	Float32() (float32, error)
+
+	// Float64 返回 float64 型脚本结果。
+	Float64() (float64, error)
 
 	// Text 返回字符串型脚本结果。
 	Text() (string, error)
@@ -96,4 +162,22 @@ type ScriptResult interface {
 
 	// Slice 返回数组型脚本结果。
 	Slice() ([]any, error)
+
+	// StringSlice 返回字符串切片型脚本结果。
+	StringSlice() ([]string, error)
+
+	// Int64Slice 返回 int64 切片型脚本结果。
+	Int64Slice() ([]int64, error)
+
+	// Uint64Slice 返回 uint64 切片型脚本结果。
+	Uint64Slice() ([]uint64, error)
+
+	// Float32Slice 返回 float32 切片型脚本结果。
+	Float32Slice() ([]float32, error)
+
+	// Float64Slice 返回 float64 切片型脚本结果。
+	Float64Slice() ([]float64, error)
+
+	// BoolSlice 返回布尔切片型脚本结果。
+	BoolSlice() ([]bool, error)
 }
