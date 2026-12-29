@@ -58,5 +58,6 @@ func (a *RedisV9Adapter) Ping(ctx context.Context) dbr.StatusResult {
 
 var _ dbr.ScriptResult = (*redis.Cmd)(nil)
 var _ dbr.StatusResult = (*redis.StatusCmd)(nil)
+var _ dbr.StringResult = (*redis.StringCmd)(nil)
 var _ dbr.BoolResult = (*redis.BoolCmd)(nil)
 var _ dbr.IntResult = (*redis.IntCmd)(nil)
