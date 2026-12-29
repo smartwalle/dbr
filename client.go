@@ -36,7 +36,7 @@ type Client interface {
 	Ping(ctx context.Context) StatusResult
 }
 
-// StatusResult 是状态类命令（如 SET）的执行结果，由适配层实现。
+// StatusResult 是状态类命令（如 SET）的执行结果，由具体 Redis 客户端返回的结果对象实现。
 type StatusResult interface {
 	// Err 返回命令执行的错误。
 	Err() error
@@ -54,7 +54,7 @@ type StatusResult interface {
 	Bytes() ([]byte, error)
 }
 
-// StringResult 是 Get 命令的执行结果，由适配层实现。
+// StringResult 是 Get 命令的执行结果，由具体 Redis 客户端返回的结果对象实现。
 type StringResult interface {
 	// Err 返回命令执行的错误。
 	Err() error
@@ -90,7 +90,7 @@ type StringResult interface {
 	Float64() (float64, error)
 }
 
-// BoolResult 是 SetNX 命令的执行结果，由适配层实现。
+// BoolResult 是 SetNX 命令的执行结果，由具体 Redis 客户端返回的结果对象实现。
 type BoolResult interface {
 	// Err 返回命令执行的错误。
 	Err() error
@@ -105,7 +105,7 @@ type BoolResult interface {
 	String() string
 }
 
-// IntResult 是 Exists 命令的执行结果，由适配层实现。
+// IntResult 是 Exists 命令的执行结果，由具体 Redis 客户端返回的结果对象实现。
 type IntResult interface {
 	// Err 返回命令执行的错误。
 	Err() error
@@ -123,7 +123,7 @@ type IntResult interface {
 	Uint64() (uint64, error)
 }
 
-// ScriptResult 是脚本执行结果，由适配层实现。
+// ScriptResult 是脚本执行结果，由具体 Redis 客户端返回的结果对象实现。
 //
 // 实现者按自己的 Redis 客户端库返回什么类型，就在取值方法里处理什么类型。
 type ScriptResult interface {
