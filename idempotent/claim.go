@@ -9,24 +9,25 @@ import (
 	"github.com/smartwalle/dbr/idempotent/internal"
 )
 
-// ClaimStatus 是 Begin 返回的 Claim 的状态。
+// ClaimStatus 是 Begin 或 TryBegin 返回的 Claim 的状态。
 type ClaimStatus uint8
 
 const (
 	// ClaimStatusAcquired 表示本次占位成功，调用方可以执行业务。
 	ClaimStatusAcquired ClaimStatus = iota + 1
 
-	// ClaimStatusInProgress 表示同一个 key 有别的调用正在执行，直接返回即可。
+	// ClaimStatusInProgress 表示同一个 key 有别的调用正在执行。
+	// TryBegin 会立即返回这个状态，Begin 会继续等待。
 	ClaimStatusInProgress
 
 	// ClaimStatusCompleted 表示这个 key 已经成功过，Claim.Result 返回上次保存的结果。
 	ClaimStatusCompleted
 )
 
-// Claim 是 Begin 返回的幂等占位凭证。
+// Claim 是 Begin 或 TryBegin 返回的幂等占位凭证。
 //
-// 只有 ClaimStatusAcquired 的 Claim 才能调用 Complete、Abort、Renew 或 KeepAlive，
-// 其它状态调用返回 ErrClaimLost。
+// 只有 Begin 或 TryBegin 刚返回的、Status 为 ClaimStatusAcquired 的 Claim 才能调用
+// Complete、Abort、Renew 或 KeepAlive；其它情况调用返回 ErrClaimLost。
 type Claim struct {
 	client dbr.Client
 
@@ -41,7 +42,7 @@ type Claim struct {
 	// retention 是 Complete 成功后结果的保留时长。
 	retention time.Duration
 
-	// status 是 Begin 返回时的状态，这个 Claim 的整个生命周期内不变。
+	// status 是 Begin 或 TryBegin 返回时的状态，这个 Claim 的整个生命周期内不变。
 	status ClaimStatus
 
 	// mu 保护 held、result、keepAliveCancel 和 keepAliveStarted：
@@ -53,22 +54,23 @@ type Claim struct {
 	keepAliveStarted bool
 }
 
-// Status 返回 Begin 返回时的状态。
+// Status 返回 Begin 或 TryBegin 给出这个 Claim 时的状态，之后不会改变。
 func (c *Claim) Status() ClaimStatus {
 	return c.status
 }
 
 // Result 返回这个 Claim 保存的成功结果。
 //
-// Begin 返回 ClaimStatusCompleted 时，它是上次 Complete 保存的结果；
+// Begin 或 TryBegin 返回 ClaimStatusCompleted 时，它是上次 Complete 保存的结果；
 // 自己调用 Complete 成功之后也能读到这次传入的结果。其它情况返回 nil。
+// result 按原样保存：nil 和空 []byte 都表现为长度为零的切片，不区分。
 func (c *Claim) Result() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.result
 }
 
-// Complete 把占位标记为成功，并保存 result，后续的 Begin 会直接拿到这个结果。
+// Complete 把占位标记为成功，并保存 result，后续的 Begin 或 TryBegin 会直接拿到这个结果。
 //
 // 只有当前 token 还持有这个占位时才能成功，否则返回 ErrClaimLost。
 // Redis 出错时占位还是自己的，调用方可以重试。
@@ -104,7 +106,7 @@ func (c *Claim) Complete(ctx context.Context, result []byte) error {
 	return nil
 }
 
-// Abort 放弃这次占位，删除 processing 记录，允许下一次 Begin 立刻重新占位。
+// Abort 放弃这次占位，删除 processing 记录，允许下一次 Begin 或 TryBegin 立刻重新占位。
 //
 // 只有业务确认没有产生副作用时才调用。占位已经不属于自己时返回 ErrClaimLost。
 // Redis 出错时占位还是自己的，调用方可以重试。
@@ -164,7 +166,7 @@ func (c *Claim) Renew(ctx context.Context) error {
 
 // KeepAlive 为占位启动后台续租，直到 ctx 取消或续租失败。
 //
-// 调用方需要在 Begin 拿到 ClaimStatusAcquired 后显式调用此方法，Begin 不会自动启用后台续租。
+// 调用方需要在 Begin 或 TryBegin 拿到 ClaimStatusAcquired 后显式调用此方法，二者都不会自动启用后台续租。
 // 启动失败会同步返回错误；启动成功后，返回的 channel 会在后台续租停止时关闭。
 //
 // 返回的 channel 在以下情况关闭：ctx 取消、Complete 或 Abort 释放占位，

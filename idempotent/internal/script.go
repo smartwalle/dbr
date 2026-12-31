@@ -1,6 +1,6 @@
 package internal
 
-// BeginScript 是 Begin 的 Lua 脚本：没有记录时占位，否则返回已有记录的状态。
+// BeginScript 是 Begin 和 TryBegin 共用的 Lua 脚本：没有记录时占位，否则返回已有记录的状态。
 //
 // 参数：
 //
@@ -15,7 +15,8 @@ package internal
 //	3 - 已经成功过，第二个元素是上次保存的结果
 //	-1 - 记录里的 state 不是合法值，第二个元素是 state 的原值
 //
-// 占位记录和结果都放在同一个 HASH 里，整个判断和写入是一个原子操作。
+// 占位记录和结果都放在同一个 HASH 里：processing 时有 state、token 两个字段，
+// completed 时有 state、token、result 三个字段。整个判断和写入是一个原子操作。
 const BeginScript = `local key = KEYS[1]
 local token = ARGV[1]
 local lease = tonumber(ARGV[2])
