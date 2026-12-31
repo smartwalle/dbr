@@ -339,7 +339,7 @@ func (g *Guard) tryBegin(ctx context.Context, redisKey string, options *Options)
 		return &Claim{status: ClaimStatusInProgress}, nil
 	case ClaimStatusCompleted:
 		var value = scriptString(scriptValue(values, 1))
-		return &Claim{status: ClaimStatusCompleted, value: []byte(value)}, nil
+		return &Claim{status: ClaimStatusCompleted, value: value}, nil
 	default:
 		return nil, fmt.Errorf("idempotent: invalid record state %q", scriptString(scriptValue(values, 1)))
 	}

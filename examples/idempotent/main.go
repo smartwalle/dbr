@@ -61,7 +61,7 @@ func basicUsage(ctx context.Context, guard *idempotent.Guard) {
 	}
 	log.Println("首次 Begin 占位成功，开始执行业务")
 
-	if err = claim.Complete(ctx, []byte("order-123")); err != nil {
+	if err = claim.Complete(ctx, "order-123"); err != nil {
 		log.Fatalln("complete error:", err)
 	}
 
@@ -89,7 +89,7 @@ func tryBeginUsage(ctx context.Context, guard *idempotent.Guard) {
 	if second.Status() == idempotent.ClaimStatusInProgress {
 		log.Println("TryBegin 看到正在执行，立即返回 ClaimStatusInProgress")
 	}
-	if err = first.Complete(ctx, nil); err != nil {
+	if err = first.Complete(ctx, ""); err != nil {
 		log.Fatalln("complete error:", err)
 	}
 }
@@ -104,7 +104,7 @@ func waitUsage(ctx context.Context, guard *idempotent.Guard) {
 	}
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		_ = owner.Complete(ctx, []byte("waited-value"))
+		_ = owner.Complete(ctx, "waited-value")
 	}()
 
 	start := time.Now()
@@ -134,7 +134,7 @@ func abortUsage(ctx context.Context, guard *idempotent.Guard) {
 	claim, err = guard.TryBegin(ctx, key)
 	if err == nil && claim.Status() == idempotent.ClaimStatusAcquired {
 		log.Println("Abort 之后重新占位成功")
-		_ = claim.Complete(ctx, nil)
+		_ = claim.Complete(ctx, "")
 	}
 }
 
@@ -175,8 +175,8 @@ func leaseExpireUsage(ctx context.Context, guard *idempotent.Guard) {
 	if fresh.Status() == idempotent.ClaimStatusAcquired {
 		log.Println("租约过期后重新占位成功")
 	}
-	if err = old.Complete(ctx, []byte("old")); errors.Is(err, idempotent.ErrClaimLost) {
+	if err = old.Complete(ctx, "old"); errors.Is(err, idempotent.ErrClaimLost) {
 		log.Println("旧 Claim Complete 返回 ErrClaimLost")
 	}
-	_ = fresh.Complete(ctx, []byte("fresh"))
+	_ = fresh.Complete(ctx, "fresh")
 }

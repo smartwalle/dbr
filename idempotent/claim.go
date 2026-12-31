@@ -49,7 +49,7 @@ type Claim struct {
 	// 它们由调用方和后台续期的协程共同访问。
 	mu               sync.Mutex
 	held             bool
-	value            []byte
+	value            string
 	keepAliveCancel  context.CancelFunc
 	keepAliveStarted bool
 }
@@ -62,9 +62,9 @@ func (c *Claim) Status() ClaimStatus {
 // Value 返回这个 Claim 保存的成功结果。
 //
 // Begin 或 TryBegin 返回 ClaimStatusCompleted 时，它是上次 Complete 保存的结果；
-// 自己调用 Complete 成功之后也能读到这次传入的结果。其它情况返回 nil。
-// value 按原样保存：nil 和空 []byte 都表现为长度为零的切片，不区分。
-func (c *Claim) Value() []byte {
+// 自己调用 Complete 成功之后也能读到这次传入的结果。其它情况返回空字符串。
+// value 以 string 原样保存，空字符串也按原样保存。
+func (c *Claim) Value() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.value
@@ -79,7 +79,7 @@ func (c *Claim) Value() []byte {
 // Redis 出错时占位还是自己的，调用方可以重试。
 //
 // 成功之后这个 Claim 不能再使用，再调用 Complete、Abort、Renew 或 KeepAlive 返回 ErrClaimLost。
-func (c *Claim) Complete(ctx context.Context, value []byte) error {
+func (c *Claim) Complete(ctx context.Context, value string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -94,7 +94,7 @@ func (c *Claim) Complete(ctx context.Context, value []byte) error {
 	defer completeCancel()
 
 	completed, err := c.client.RunScript(completeCtx, internal.CompleteScript,
-		[]string{c.key}, c.token, string(value), c.retention.Milliseconds()).Int()
+		[]string{c.key}, c.token, value, c.retention.Milliseconds()).Int()
 	if err != nil {
 		return err
 	}
