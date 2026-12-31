@@ -16,20 +16,20 @@
 //	}
 //	switch claim.Status() {
 //	case idempotent.ClaimStatusAcquired:
-//		result, err := doWork(ctx)
+//		value, err := doWork(ctx)
 //		if err != nil {
 //			_ = claim.Abort(ctx)
 //			return err
 //		}
-//		return claim.Complete(ctx, result)
+//		return claim.Complete(ctx, value)
 //	case idempotent.ClaimStatusCompleted:
-//		return claim.Result()
+//		return claim.Value()
 //	}
 //
 // Begin 遇到同一个 key 正在执行时，会在 Timeout（默认 5 秒）内按 RetryDelay（默认 50 毫秒）
 // 轮询等待其它调用完成。不想等待时用 TryBegin，它会立刻返回 ClaimStatusInProgress。
 //
-// 所有状态都保存在同一个 Redis HASH 里（state、token、result），一次状态转换是一个 Lua 原子操作。
+// 所有状态都保存在同一个 Redis HASH 里（state、token、value），一次状态转换是一个 Lua 原子操作。
 // 存幂等 key 的 Redis 实例要用 noeviction：带 TTL 的 key 被内存淘汰策略淘汰，等于幂等记录凭空消失。
 //
 // 占位带租约：持有者在 Complete 或 Abort 之前崩溃，Lease 到期后占位自动消失，
@@ -289,7 +289,7 @@ func (g *Guard) Begin(ctx context.Context, key string, opts ...Option) (*Claim, 
 // err 为 nil 时 Claim 一定非 nil：
 //   - ClaimStatusAcquired：本次占位成功，可以执行业务，之后调用 Claim.Complete 或 Claim.Abort；
 //   - ClaimStatusInProgress：同一个 key 有别的调用正在执行，直接返回；
-//   - ClaimStatusCompleted：这个 key 已经成功过，Claim.Result 返回上次保存的结果。
+//   - ClaimStatusCompleted：这个 key 已经成功过，Claim.Value 返回上次保存的结果。
 //
 // err 只表示 Redis 调用失败、key 不合法这类异常，不代表幂等判定。
 // opts 是这一次调用的配置：Lease、Retention 影响这个 key 的这一轮占位；
@@ -338,8 +338,8 @@ func (g *Guard) tryBegin(ctx context.Context, redisKey string, options *Options)
 	case ClaimStatusInProgress:
 		return &Claim{status: ClaimStatusInProgress}, nil
 	case ClaimStatusCompleted:
-		var result = scriptString(scriptValue(values, 1))
-		return &Claim{status: ClaimStatusCompleted, result: []byte(result)}, nil
+		var value = scriptString(scriptValue(values, 1))
+		return &Claim{status: ClaimStatusCompleted, value: []byte(value)}, nil
 	default:
 		return nil, fmt.Errorf("idempotent: invalid record state %q", scriptString(scriptValue(values, 1)))
 	}

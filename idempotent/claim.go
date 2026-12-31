@@ -20,7 +20,7 @@ const (
 	// TryBegin 会立即返回这个状态，Begin 会继续等待。
 	ClaimStatusInProgress
 
-	// ClaimStatusCompleted 表示这个 key 已经成功过，Claim.Result 返回上次保存的结果。
+	// ClaimStatusCompleted 表示这个 key 已经成功过，Claim.Value 返回上次保存的结果。
 	ClaimStatusCompleted
 )
 
@@ -45,11 +45,11 @@ type Claim struct {
 	// status 是 Begin 或 TryBegin 返回时的状态，这个 Claim 的整个生命周期内不变。
 	status ClaimStatus
 
-	// mu 保护 held、result、keepAliveCancel 和 keepAliveStarted：
+	// mu 保护 held、value、keepAliveCancel 和 keepAliveStarted：
 	// 它们由调用方和后台续期的协程共同访问。
 	mu               sync.Mutex
 	held             bool
-	result           []byte
+	value            []byte
 	keepAliveCancel  context.CancelFunc
 	keepAliveStarted bool
 }
@@ -59,24 +59,27 @@ func (c *Claim) Status() ClaimStatus {
 	return c.status
 }
 
-// Result 返回这个 Claim 保存的成功结果。
+// Value 返回这个 Claim 保存的成功结果。
 //
 // Begin 或 TryBegin 返回 ClaimStatusCompleted 时，它是上次 Complete 保存的结果；
 // 自己调用 Complete 成功之后也能读到这次传入的结果。其它情况返回 nil。
-// result 按原样保存：nil 和空 []byte 都表现为长度为零的切片，不区分。
-func (c *Claim) Result() []byte {
+// value 按原样保存：nil 和空 []byte 都表现为长度为零的切片，不区分。
+func (c *Claim) Value() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.result
+	return c.value
 }
 
-// Complete 把占位标记为成功，并保存 result，后续的 Begin 或 TryBegin 会直接拿到这个结果。
+// Complete 把占位标记为成功，并保存 value，后续的 Begin 或 TryBegin 会直接拿到这个结果。
+//
+// value 会原样保存在 Redis 的 HASH 里，建议只存需要回放的小结果（例如状态码、ID 或小段 JSON）。
+// 包不限制 value 的大小，过大的结果会占用 Redis 内存并增加网络开销。
 //
 // 只有当前 token 还持有这个占位时才能成功，否则返回 ErrClaimLost。
 // Redis 出错时占位还是自己的，调用方可以重试。
 //
 // 成功之后这个 Claim 不能再使用，再调用 Complete、Abort、Renew 或 KeepAlive 返回 ErrClaimLost。
-func (c *Claim) Complete(ctx context.Context, result []byte) error {
+func (c *Claim) Complete(ctx context.Context, value []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -91,7 +94,7 @@ func (c *Claim) Complete(ctx context.Context, result []byte) error {
 	defer completeCancel()
 
 	completed, err := c.client.RunScript(completeCtx, internal.CompleteScript,
-		[]string{c.key}, c.token, string(result), c.retention.Milliseconds()).Int()
+		[]string{c.key}, c.token, string(value), c.retention.Milliseconds()).Int()
 	if err != nil {
 		return err
 	}
@@ -102,7 +105,7 @@ func (c *Claim) Complete(ctx context.Context, result []byte) error {
 
 	c.held = false
 	c.token = ""
-	c.result = result
+	c.value = value
 	return nil
 }
 

@@ -16,7 +16,7 @@ package internal
 //	-1 - 记录里的 state 不是合法值，第二个元素是 state 的原值
 //
 // 占位记录和结果都放在同一个 HASH 里：processing 时有 state、token 两个字段，
-// completed 时有 state、token、result 三个字段。整个判断和写入是一个原子操作。
+// completed 时有 state、token、value 三个字段。整个判断和写入是一个原子操作。
 const BeginScript = `local key = KEYS[1]
 local token = ARGV[1]
 local lease = tonumber(ARGV[2])
@@ -31,7 +31,7 @@ if state == 'processing' then
 	return {2, ''}
 end
 if state == 'completed' then
-	return {3, redis.call('HGET', key, 'result') or ''}
+	return {3, redis.call('HGET', key, 'value') or ''}
 end
 return {-1, state}
 `
@@ -42,7 +42,7 @@ return {-1, state}
 //
 //	KEYS[1] - 幂等 key
 //	ARGV[1] - 占位 token
-//	ARGV[2] - 这次成功要保存的结果
+//	ARGV[2] - 这次成功要保存的值
 //	ARGV[3] - 成功结果的保留时长（毫秒），0 表示不过期
 //
 // 返回 1 表示成功，0 表示这个 token 已经不再持有占位。
@@ -51,7 +51,7 @@ return {-1, state}
 // token 不匹配说明租约过期后这个 key 已经被别人重新占位，不能覆盖别人的状态。
 const CompleteScript = `local key = KEYS[1]
 local token = ARGV[1]
-local result = ARGV[2]
+local value = ARGV[2]
 local retention = tonumber(ARGV[3])
 
 local state = redis.call('HGET', key, 'state')
@@ -68,7 +68,7 @@ if redis.call('HGET', key, 'token') ~= token then
 	return 0
 end
 
-redis.call('HSET', key, 'state', 'completed', 'result', result)
+redis.call('HSET', key, 'state', 'completed', 'value', value)
 if retention > 0 then
 	redis.call('PEXPIRE', key, retention)
 else
