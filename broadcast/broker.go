@@ -1,11 +1,11 @@
-// Package redisbroad 提供基于 Redis Pub/Sub 的 best-effort 广播。
+// Package broadcast 提供基于 Redis Pub/Sub 的 best-effort 广播。
 //
 // 一条消息会发给当前所有订阅者：订阅者离线、连接断开或处理失败时消息直接丢失。
 // 本包不提供持久化、确认、重试、消费组或重放，不能当可靠消息队列使用。
 //
 // 典型用法：
 //
-//	broker := redisbroad.New(client, "cache-invalidate")
+//	broker := broadcast.New(client, "cache-invalidate")
 //
 //	sub, err := broker.Subscribe(ctx, "user")
 //	if err != nil {
@@ -22,7 +22,7 @@
 //	}
 //
 //	_, err = broker.Publish(ctx, "user", []byte("refresh"))
-package redisbroad
+package broadcast
 
 import (
 	"context"
@@ -34,10 +34,10 @@ import (
 var (
 	// ErrInvalidChannel 表示传入的 channel 不合法。
 	// 常见原因：channel 为空，或者只有空白字符。
-	ErrInvalidChannel = errors.New("redisbroad: invalid channel")
+	ErrInvalidChannel = errors.New("broadcast: invalid channel")
 
 	// ErrSubscriptionClosed 表示订阅已经关闭。
-	ErrSubscriptionClosed = errors.New("redisbroad: subscription closed")
+	ErrSubscriptionClosed = errors.New("broadcast: subscription closed")
 )
 
 // Broker 是 Redis 广播的入口。
@@ -49,11 +49,11 @@ type Broker struct {
 }
 
 // New 创建一个广播入口。name 是业务命名空间，实际 Redis channel 名为
-// dbr:redisbroad:<name>:<channel>。
+// dbr:broadcast:<name>:<channel>。
 func New(client Client, name string) *Broker {
 	return &Broker{
 		client: client,
-		prefix: "dbr:redisbroad:" + name + ":",
+		prefix: "dbr:broadcast:" + name + ":",
 	}
 }
 
@@ -107,16 +107,32 @@ type boundSubscription struct {
 }
 
 // Receive 等到一条消息，并填上调用方传入的短 channel。
+//
+// ctx 取消时关闭当前订阅并返回 ctx 的错误。
 func (s *boundSubscription) Receive(ctx context.Context) (*Message, error) {
 	if s.Closed() {
 		return nil, ErrSubscriptionClosed
 	}
+	if err := ctx.Err(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+
+	// 底层 Receive 可能不响应 ctx 取消，用 Close 打断它的阻塞读。
+	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	defer stop()
 
 	var message, err = s.Subscription.Receive(ctx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if s.Closed() {
 			return nil, ErrSubscriptionClosed
 		}
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 

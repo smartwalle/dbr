@@ -6,8 +6,8 @@ import (
 	"log"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/smartwalle/dbr/broadcast"
 	"github.com/smartwalle/dbr/examples"
-	"github.com/smartwalle/dbr/redisbroad"
 	"github.com/smartwalle/dotenv"
 )
 
@@ -27,7 +27,7 @@ func main() {
 		log.Fatalln("redis ping error:", err)
 	}
 
-	broker := redisbroad.New(examples.NewRedisV9Adapter(rClient), "redisbroad-demo")
+	broker := broadcast.New(examples.NewRedisV9Adapter(rClient), "broadcast-demo")
 
 	for i := 0; i < 10000; i++ {
 		count, err := broker.Publish(context.Background(), "notice", []byte(fmt.Sprintf("hello-%d", i)))

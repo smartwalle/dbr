@@ -7,8 +7,8 @@ import (
 	"syscall"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/smartwalle/dbr/broadcast"
 	"github.com/smartwalle/dbr/examples"
-	"github.com/smartwalle/dbr/redisbroad"
 	"github.com/smartwalle/dotenv"
 )
 
@@ -31,14 +31,14 @@ func main() {
 		log.Fatalln("redis ping error:", err)
 	}
 
-	broker := redisbroad.New(examples.NewRedisV9Adapter(rClient), "redisbroad-demo")
+	broker := broadcast.New(examples.NewRedisV9Adapter(rClient), "broadcast-demo")
 	sub, err := broker.Subscribe(ctx, "notice")
 	if err != nil {
 		log.Fatalln("subscribe error:", err)
 	}
 	defer sub.Close()
 
-	log.Println("redisbroad receiver started")
+	log.Println("broadcast receiver started")
 	for {
 		message, err := sub.Receive(ctx)
 		if err != nil {
@@ -50,5 +50,5 @@ func main() {
 		}
 		log.Printf("received: channel=%s payload=%s", message.Channel, message.Payload)
 	}
-	log.Println("redisbroad receiver stopped")
+	log.Println("broadcast receiver stopped")
 }
