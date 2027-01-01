@@ -12,11 +12,21 @@ type Client interface {
 	// IsNil 判断 err 是否为 Get 的未命中错误。
 	IsNil(err error) bool
 
-	// RunScript 执行 source 这段 Lua 脚本。
+	// RunScript 执行 script 这段 Lua 脚本。
 	//
 	// keys 是脚本的 KEYS，args 是脚本的 ARGV。
 	// 返回的 ScriptResult 只能按脚本实际返回的类型读取，调用方用 Err 取执行错误。
-	RunScript(ctx context.Context, source string, keys []string, args ...any) ScriptResult
+	RunScript(ctx context.Context, script string, keys []string, args ...any) ScriptResult
+
+	// Eval 用 EVAL 命令执行 script 这段 Lua 脚本。
+	//
+	// keys 是脚本的 KEYS，args 是脚本的 ARGV。
+	Eval(ctx context.Context, script string, keys []string, args ...any) ScriptResult
+
+	// EvalSha 用 EVALSHA 命令执行 sha1 对应的缓存脚本。
+	//
+	// sha1 是脚本原文的 SHA-1 摘要（40 位小写十六进制），脚本不在缓存中时返回 NOSCRIPT 错误。
+	EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) ScriptResult
 
 	// Set 设置字符串 key，expiration 为 0 表示不过期。
 	//

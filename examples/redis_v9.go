@@ -22,8 +22,18 @@ func NewRedisV9Adapter(client redis.UniversalClient) *RedisV9Adapter {
 var _ dbr.Client = (*RedisV9Adapter)(nil)
 
 // RunScript 执行 source 这段 Lua 脚本。
-func (a *RedisV9Adapter) RunScript(ctx context.Context, source string, keys []string, args ...any) dbr.ScriptResult {
-	return a.client.Eval(ctx, source, keys, args...)
+func (a *RedisV9Adapter) RunScript(ctx context.Context, script string, keys []string, args ...any) dbr.ScriptResult {
+	return a.client.Eval(ctx, script, keys, args...)
+}
+
+// Eval 用 EVAL 命令执行 script 这段 Lua 脚本。
+func (a *RedisV9Adapter) Eval(ctx context.Context, script string, keys []string, args ...any) dbr.ScriptResult {
+	return a.client.Eval(ctx, script, keys, args...)
+}
+
+// EvalSha 用 EVALSHA 命令执行 sha1 对应的缓存脚本。
+func (a *RedisV9Adapter) EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) dbr.ScriptResult {
+	return a.client.EvalSha(ctx, sha1, keys, args...)
 }
 
 // Set 设置字符串 key，expiration 为 0 表示不过期。
