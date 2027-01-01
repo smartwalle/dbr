@@ -5,7 +5,7 @@
 // 长期看各优先级的出队比例等于权重比，且分布平滑；它不是严格优先级队列，低权重的
 // 优先级也会被取到。同一优先级内的消息按先进先出顺序取出。
 //
-// 相同 name 的 Queue 共享 Redis 中的同一个队列，多个实例可以并发使用。队列是普通
+// 队列数据保存在 Redis，可以被多个 goroutine 或多个进程同时使用。本队列是普通
 // 队列：Dequeue 取到即删，不提供 Ack、重投或重试。
 //
 // 典型用法：
@@ -50,8 +50,8 @@ var (
 
 // Queue 是一个多优先级加权队列。
 //
-// 相同 name 的 Queue 共用同一个队列。创建后先用 UpsertPriority 配置优先级，再用
-// Enqueue 入队、Dequeue 出队；Queue 没有本地状态，可以并发使用。
+// 使用前先用 UpsertPriority 配置优先级，再用 Enqueue 入队、Dequeue 出队。
+// Queue 不持有队列状态，可以在多个 goroutine 间并发使用。
 type Queue struct {
 	client dbr.Client
 
@@ -61,10 +61,9 @@ type Queue struct {
 	queuePrefix string
 }
 
-// New 创建名为 name 的多优先级加权队列。
+// New 创建一个多优先级加权队列。
 //
-// 相同 name 的 Queue 共用同一个队列。创建后先用 UpsertPriority 配置优先级。
-// name 为空时所有操作返回 ErrInvalidQueue。
+// 创建后先用 UpsertPriority 配置优先级。name 为空时所有操作返回 ErrInvalidQueue。
 func New(client dbr.Client, name string) *Queue {
 	name = strings.TrimSpace(name)
 	return &Queue{
@@ -78,9 +77,9 @@ func New(client dbr.Client, name string) *Queue {
 
 // UpsertPriority 新增一个优先级，或修改已有优先级的权重；成功后所有实例立即生效。
 //
-// priority 是优先级名（首尾空白会被去掉），weight 必须大于等于 0：大于 0 参与 Dequeue 调度；0 表示
-// 暂停该优先级，不参与调度但已入队的消息保留，再传入正权重即可恢复。修改已有
-// 权重不会重置它的调度进度，下一次 Dequeue 按新权重继续；新优先级从头开始调度。
+// priority 首尾空白会被去掉。weight 必须大于等于 0：大于 0 参与 Dequeue 调度；
+// 0 表示暂停该优先级，不参与调度但已入队的消息保留，再传入正权重即可恢复。
+// 修改已有权重不会重置它的调度进度，下一次 Dequeue 按新权重继续；新优先级从头开始调度。
 //
 // priority 为空返回 ErrInvalidPriority，weight 为负数返回 ErrInvalidWeight。
 func (q *Queue) UpsertPriority(ctx context.Context, priority string, weight int) error {
