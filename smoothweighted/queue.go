@@ -78,7 +78,7 @@ func New(client dbr.Client, name string) *Queue {
 
 // UpsertPriority 新增一个优先级，或修改已有优先级的权重；成功后所有实例立即生效。
 //
-// priority 是优先级名，weight 必须大于等于 0：大于 0 参与 Dequeue 调度；0 表示
+// priority 是优先级名（首尾空白会被去掉），weight 必须大于等于 0：大于 0 参与 Dequeue 调度；0 表示
 // 暂停该优先级，不参与调度但已入队的消息保留，再传入正权重即可恢复。修改已有
 // 权重不会重置它的调度进度，下一次 Dequeue 按新权重继续；新优先级从头开始调度。
 //
@@ -87,7 +87,8 @@ func (q *Queue) UpsertPriority(ctx context.Context, priority string, weight int)
 	if q.name == "" {
 		return ErrInvalidQueue
 	}
-	if strings.TrimSpace(priority) == "" {
+	priority = strings.TrimSpace(priority)
+	if priority == "" {
 		return ErrInvalidPriority
 	}
 	if weight < 0 {
@@ -105,7 +106,7 @@ func (q *Queue) UpsertPriority(ctx context.Context, priority string, weight int)
 	return nil
 }
 
-// DeletePriority 删除一个优先级。
+// DeletePriority 删除一个优先级，priority 首尾空白会被去掉。
 //
 // 只有该优先级没有未消费的消息时才能删除：还有消息时返回 ErrPriorityNotEmpty，
 // 不做任何修改。成功后它的权重配置和调度状态一并删除，其他优先级不受影响。
@@ -114,7 +115,8 @@ func (q *Queue) DeletePriority(ctx context.Context, priority string) error {
 	if q.name == "" {
 		return ErrInvalidQueue
 	}
-	if strings.TrimSpace(priority) == "" {
+	priority = strings.TrimSpace(priority)
+	if priority == "" {
 		return ErrInvalidPriority
 	}
 
@@ -165,13 +167,14 @@ func (q *Queue) Priorities(ctx context.Context) (map[string]int, error) {
 
 // Enqueue 把一条消息追加到指定优先级队列的末尾，同一优先级内按先进先出顺序出队。
 //
-// priority 没有配置时返回 ErrUnknownPriority，priority 为空返回 ErrInvalidPriority。
+// priority 首尾空白会被去掉。priority 没有配置时返回 ErrUnknownPriority，priority 为空返回 ErrInvalidPriority。
 // body 原样保存。
 func (q *Queue) Enqueue(ctx context.Context, priority string, body string) error {
 	if q.name == "" {
 		return ErrInvalidQueue
 	}
-	if strings.TrimSpace(priority) == "" {
+	priority = strings.TrimSpace(priority)
+	if priority == "" {
 		return ErrInvalidPriority
 	}
 
