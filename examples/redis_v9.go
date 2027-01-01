@@ -21,6 +21,16 @@ func NewRedisV9Adapter(client redis.UniversalClient) *RedisV9Adapter {
 
 var _ dbr.Client = (*RedisV9Adapter)(nil)
 
+// IsNil 判断 err 是否为 Get 的未命中错误。
+func (a *RedisV9Adapter) IsNil(err error) bool {
+	return errors.Is(err, redis.Nil)
+}
+
+// Ping 检查 Redis 连接是否可用。
+func (a *RedisV9Adapter) Ping(ctx context.Context) dbr.StatusResult {
+	return a.client.Ping(ctx)
+}
+
 // RunScript 执行 source 这段 Lua 脚本。
 func (a *RedisV9Adapter) RunScript(ctx context.Context, script string, keys []string, args ...any) dbr.ScriptResult {
 	return a.client.Eval(ctx, script, keys, args...)
@@ -46,11 +56,6 @@ func (a *RedisV9Adapter) Get(ctx context.Context, key string) dbr.StringResult {
 	return a.client.Get(ctx, key)
 }
 
-// IsNil 判断 err 是否为 Get 的未命中错误。
-func (a *RedisV9Adapter) IsNil(err error) bool {
-	return errors.Is(err, redis.Nil)
-}
-
 // SetNX 只在 key 不存在时设置字符串 key，expiration 为 0 表示不过期。
 func (a *RedisV9Adapter) SetNX(ctx context.Context, key string, value string, expiration time.Duration) dbr.BoolResult {
 	return a.client.SetNX(ctx, key, value, expiration)
@@ -59,11 +64,6 @@ func (a *RedisV9Adapter) SetNX(ctx context.Context, key string, value string, ex
 // Exists 判断 key 是否存在。
 func (a *RedisV9Adapter) Exists(ctx context.Context, key string) dbr.IntResult {
 	return a.client.Exists(ctx, key)
-}
-
-// Ping 检查 Redis 连接是否可用。
-func (a *RedisV9Adapter) Ping(ctx context.Context) dbr.StatusResult {
-	return a.client.Ping(ctx)
 }
 
 var _ dbr.ScriptResult = (*redis.Cmd)(nil)

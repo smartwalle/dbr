@@ -12,6 +12,9 @@ type Client interface {
 	// IsNil 判断 err 是否为 Get 的未命中错误。
 	IsNil(err error) bool
 
+	// Ping 检查 Redis 连接是否可用。
+	Ping(ctx context.Context) StatusResult
+
 	// RunScript 执行 script 这段 Lua 脚本。
 	//
 	// keys 是脚本的 KEYS，args 是脚本的 ARGV。
@@ -41,9 +44,6 @@ type Client interface {
 
 	// Exists 判断 key 是否存在。
 	Exists(ctx context.Context, key string) IntResult
-
-	// Ping 检查 Redis 连接是否可用。
-	Ping(ctx context.Context) StatusResult
 }
 
 // StatusResult 是状态类命令（如 SET）的执行结果，由具体 Redis 客户端返回的结果对象实现。
