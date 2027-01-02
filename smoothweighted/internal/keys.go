@@ -9,8 +9,8 @@ func QueuePrefix(name string) string {
 	return "dbr:smoothweighted:{" + name + "}:queue:"
 }
 
-// WeightsKey 返回优先级权重配置的 STRING key：dbr:smoothweighted:{name}:weights。
-// 值是 JSON object，key 是优先级名，value 是权重（整数，0 表示暂停）。
+// WeightsKey 返回优先级权重配置的 HASH key：dbr:smoothweighted:{name}:weights。
+// field 是优先级名，value 是权重（整数，0 表示暂停）。
 func WeightsKey(name string) string {
 	return "dbr:smoothweighted:{" + name + "}:weights"
 }

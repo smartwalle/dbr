@@ -22,9 +22,9 @@ package smoothweighted
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/smartwalle/dbr"
@@ -141,25 +141,21 @@ func (q *Queue) Priorities(ctx context.Context) (map[string]int, error) {
 		return nil, ErrInvalidQueue
 	}
 
-	raw, err := q.client.Get(ctx, q.weightsKey).Result()
+	values, err := q.client.RunScript(ctx, internal.PrioritiesScript, []string{q.weightsKey}).Slice()
 	if err != nil {
-		if q.client.IsNil(err) {
-			return map[string]int{}, nil
-		}
 		return nil, err
 	}
+	if len(values)%2 != 0 {
+		return nil, fmt.Errorf("smoothweighted: invalid priorities result length %d", len(values))
+	}
 
-	var priorities map[string]int
-	if err = json.Unmarshal([]byte(raw), &priorities); err != nil {
-		return nil, fmt.Errorf("smoothweighted: invalid weights value: %w", err)
-	}
-	if priorities == nil {
-		priorities = map[string]int{}
-	}
-	for priority, weight := range priorities {
-		if weight < 0 {
-			return nil, fmt.Errorf("smoothweighted: invalid weight value %d for priority %q", weight, priority)
+	priorities := make(map[string]int, len(values)/2)
+	for i := 0; i < len(values); i += 2 {
+		weight, ok := scriptInt64(values[i+1])
+		if !ok || weight < 0 {
+			return nil, fmt.Errorf("smoothweighted: invalid weight value %v", values[i+1])
 		}
+		priorities[scriptString(values[i])] = int(weight)
 	}
 	return priorities, nil
 }
@@ -229,5 +225,19 @@ func scriptString(value any) string {
 		return ""
 	default:
 		return fmt.Sprint(raw)
+	}
+}
+
+func scriptInt64(value any) (int64, bool) {
+	switch raw := value.(type) {
+	case int64:
+		return raw, true
+	case int:
+		return int64(raw), true
+	case string:
+		n, err := strconv.ParseInt(raw, 10, 64)
+		return n, err == nil
+	default:
+		return 0, false
 	}
 }
